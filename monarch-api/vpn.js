@@ -1,0 +1,44 @@
+/* Server catalog, networks, app updates and info. Response shapes follow the SafeKeep backend contract so the native engine can consume them. */
+const isJson=v=>{try{JSON.parse(v);return true}catch{return false}};
+module.exports=({app,q,auth,admin,rank,RANK})=>{
+  const get=async()=>Object.fromEntries((await q('select * from settings')).map(r=>[r.key,r.value]));
+  const bump=()=>q("insert into settings values('revision','1') on conflict(key) do update set value=(settings.value::bigint+1)::text");
+  const slug=s=>String(s).trim().toLowerCase().replace(/[^a-z0-9_-]+/g,'-');
+
+  app.get('/api/health',(req,res)=>res.json({ok:true,time:new Date()}));
+  app.get('/api/info',async(req,res)=>{const s=await get();res.json({about:s.about||'',support_contact:s.support_contact||'',maintenance:s.maintenance||''})});
+
+  /* members: servers the plan allows carry config_json; others are returned locked (only with ?all=1) and never carry config */
+  app.get('/api/v1/vpn/servers',auth,async(req,res)=>{
+    const s=await get(),r=rank(req.user),all=req.query.all==='1';
+    const nets=await q('select * from networks where enabled order by priority,name');
+    const rows=await q('select * from servers where enabled order by priority,name');
+    const servers=rows.map(x=>{const locked=RANK[x.tier]>r;return{id:x.id,name:x.name,country:x.country,city:x.city,protocol:x.protocol,enabled:true,priority:x.priority,package_id:x.tier,network_id:x.network_id||null,locked,...(locked?{}:{config_json:x.config})}}).filter(x=>all||!x.locked);
+    res.json({revision:+(s.revision||1),issued_at:new Date().toISOString(),update_mode:s.update_mode==='force'?'force':'prompt',force_update:s.update_mode==='force',note:s.note||'',servers,networks:nets.map(n=>({id:n.id,name:n.name,carrier:n.carrier,icon:n.icon,detail:n.detail,package_id:n.tier,priority:n.priority,enabled:true}))});
+  });
+  app.get('/api/v1/app/update',async(req,res)=>{const s=await get();res.json({version_code:+s.version_code||0,version_name:s.version_name||'',required:s.required==='true',apk_url:s.apk_url||'',sha256:s.sha256||'',release_notes:s.release_notes||'',size_bytes:+s.size_bytes||0})});
+
+  /* admin */
+  const KEYS=['update_mode','note','about','support_contact','maintenance','version_code','version_name','required','apk_url','sha256','release_notes','size_bytes'];
+  app.get('/admin/settings',admin,async(req,res)=>res.json(await get()));
+  app.put('/admin/settings',admin,async(req,res)=>{for(const k of KEYS)if(req.body[k]!==undefined)await q('insert into settings values($1,$2) on conflict(key) do update set value=$2',[k,String(req.body[k])]);await bump();res.json({ok:true})});
+  app.post('/admin/servers',admin,async(req,res)=>{
+    const b=req.body,cfg=String(b.config||'').trim();
+    if(!b.id||!b.name||!cfg)return res.status(400).json({error:'Add an id, a name and the server config'});
+    if(cfg.startsWith('{')&&!isJson(cfg))return res.status(400).json({error:'The config is not valid JSON'});
+    await q(`insert into servers(id,name,country,city,protocol,tier,priority,network_id,enabled,config) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+      on conflict(id) do update set name=$2,country=$3,city=$4,protocol=$5,tier=$6,priority=$7,network_id=$8,enabled=$9,config=$10`,
+      [slug(b.id),b.name,b.country||'',b.city||'',b.protocol||'standard',RANK[b.tier]?b.tier:'standard',+b.priority||100,b.network_id?slug(b.network_id):null,b.enabled!=='false',cfg]);
+    await bump();res.json({ok:true});
+  });
+  app.post('/admin/servers/:id/toggle',admin,async(req,res)=>{await q('update servers set enabled=not enabled where id=$1',[req.params.id]);await bump();res.json({ok:true})});
+  app.delete('/admin/servers/:id',admin,async(req,res)=>{await q('delete from servers where id=$1',[req.params.id]);await bump();res.json({ok:true})});
+  app.post('/admin/networks',admin,async(req,res)=>{
+    const b=req.body;if(!b.id||!b.name)return res.status(400).json({error:'Add an id and a name'});
+    await q(`insert into networks(id,name,carrier,icon,detail,tier,priority,enabled) values($1,$2,$3,$4,$5,$6,$7,$8)
+      on conflict(id) do update set name=$2,carrier=$3,icon=$4,detail=$5,tier=$6,priority=$7,enabled=$8`,
+      [slug(b.id),b.name,b.carrier||'',b.icon||'globe',b.detail||'',RANK[b.tier]?b.tier:'standard',+b.priority||100,b.enabled!=='false']);
+    await bump();res.json({ok:true});
+  });
+  app.delete('/admin/networks/:id',admin,async(req,res)=>{await q('delete from networks where id=$1',[req.params.id]);await bump();res.json({ok:true})});
+};

@@ -1,0 +1,67 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monarch Admin</title>
+<style>
+:root{--ink:#0a0a0a;--mut:#6f6f6f;--line:#e8e8e8;--soft:#f6f6f6}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 Inter,system-ui,sans-serif;color:var(--ink);background:#fff}
+header{display:flex;gap:8px;align-items:center;padding:16px 24px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+h1{font:600 22px Georgia,serif;margin:0 18px 0 0}
+nav{display:flex;gap:6px;flex-wrap:wrap;flex:1}
+button,input,select,textarea{font:inherit;color:var(--ink);border:1px solid var(--line);background:#fff;border-radius:12px;padding:9px 14px}
+button{cursor:pointer;background:var(--soft)}button.on{border-color:var(--ink)}button.sm{padding:4px 10px;border-radius:10px;font-size:12px;margin-right:4px}
+main{padding:24px;max-width:1200px;margin:auto}
+form{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:22px;padding:16px;border:1px solid var(--line);border-radius:18px}
+form input,form select,form textarea{flex:1 1 180px}
+.login{max-width:360px;margin:20vh auto;text-align:center}.login input{width:100%;margin:14px 0}
+.wrap{overflow:auto;border:1px solid var(--line);border-radius:18px}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:top;max-width:280px;overflow-wrap:anywhere}
+label.fl{display:flex;flex-direction:column;gap:4px;flex:1 1 260px;color:var(--mut);font-size:12px}textarea{min-height:44px}
+th{color:var(--mut);font-weight:500;background:var(--soft)}tr:last-child td{border-bottom:0}
+</style></head><body><div id="app"></div><script>
+const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let K=localStorage.ak||'',tab='files';
+async function api(m,u,b,form){const r=await fetch('/admin'+u,{method:m,headers:{'x-admin-key':K,...(b&&!form?{'content-type':'application/json'}:{})},body:form?b:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Request failed');return j}
+const NAMES={files:'Files',users:'Members',plans:'Plans',coupons:'Coupons',announcements:'Announcements',tickets:'Support',servers:'Servers',networks:'Networks',info:'App and info',payments:'Payments'};
+const COLS={files:['id','title','tier','price_cents','size'],users:['id','email','tier','expires_at','banned'],plans:['tier','price_cents','days','perks'],coupons:['code','percent','used','max_uses','expires_at'],announcements:['id','title','body'],tickets:['id','user_id','subject','message','reply','status'],servers:['id','name','country','city','protocol','tier','priority','network_id','enabled'],networks:['id','name','carrier','detail','tier','priority','enabled'],info:[],payments:['id','user_id','kind','ref','amount_cents','coupon','status']};
+const TIER='<select name="tier"><option>standard</option><option>premium</option><option>diamond</option></select>';
+const PROTO='<select name="protocol"><option>vless</option><option>vmess</option><option>trojan</option><option>shadowsocks</option><option>standard</option></select>',YN='<select name="enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select>';
+const FORMS={
+servers:`<form data-f="servers"><input name="id" placeholder="Server id, e.g. za-jhb-1" required><input name="name" placeholder="Display name" required><input name="country" placeholder="Country"><input name="city" placeholder="City">${PROTO}<input name="network_id" placeholder="Network id (optional)">${TIER}<input name="priority" type="number" placeholder="Priority (lower is first)" value="100">${YN}<textarea name="config" rows="5" placeholder="Server config: Xray JSON or share link" required></textarea><button>Save server</button></form>`,
+networks:`<form data-f="networks"><input name="id" placeholder="Network id, e.g. telkom" required><input name="name" placeholder="Display name" required><input name="carrier" placeholder="Carrier label"><input name="icon" placeholder="Icon key" value="globe"><input name="detail" placeholder="Short description">${TIER}<input name="priority" type="number" value="100">${YN}<button>Save network</button></form>`,
+files:`<form data-f="files"><input name="title" placeholder="Title" required><input name="description" placeholder="Description">${TIER}<input name="price" type="number" step="0.01" min="0" placeholder="Price in Rand (0 = members only)"><input name="file" type="file" required><button>Upload file</button></form>`,
+coupons:`<form data-f="coupons"><input name="code" placeholder="Code" required><input name="percent" type="number" min="1" max="100" placeholder="Percent off" required><input name="max_uses" type="number" placeholder="Max uses (0 = unlimited)"><input name="expires_at" type="datetime-local"><button>Create coupon</button></form>`,
+announcements:`<form data-f="announcements"><input name="title" placeholder="Title" required><textarea name="body" placeholder="Message" required></textarea><button>Publish announcement</button></form>`};
+const ACTS={servers:[['sedit','Edit'],['stog','Enable or disable'],['del','Delete']],networks:[['nedit','Edit'],['del','Delete']],files:[['edit','Edit'],['del','Delete']],users:[['days','Add days'],['tier','Set tier'],['ban','Ban or unban'],['dev','Reset device']],plans:[['plan','Edit']],coupons:[['del','Delete']],announcements:[['del','Delete']],tickets:[['reply','Reply']]};
+const fmt=(c,v)=>c.endsWith('_cents')?'R'+(v/100).toFixed(2):c==='size'?(v/1e6).toFixed(1)+' MB':/_at$/.test(c)&&v?new Date(v).toLocaleString():v;
+let ROWS=[];
+const head=()=>`<header><h1>Monarch</h1><nav>${Object.entries(NAMES).map(([k,v])=>`<button class="${k===tab?'on':''}" data-a="tab" data-id="${k}">${v}</button>`).join('')}</nav><button data-a="out">Sign out</button></header>`;
+async function renderInfo(){let s={};try{s=await api('GET','/settings')}catch(e){alert(e.message)}
+ const f=(n,l,t='text')=>`<label class="fl">${l}<input name="${n}" type="${t}" value="${esc(s[n]||'')}"></label>`,a=(n,l)=>`<label class="fl">${l}<textarea name="${n}" rows="3">${esc(s[n]||'')}</textarea></label>`;
+ $('#app').innerHTML=head()+`<main><form data-f="settings"><h3 style="width:100%;margin:0">Server list and info (revision ${esc(s.revision||1)})</h3><label class="fl">Update mode<select name="update_mode"><option value="prompt" ${s.update_mode!=='force'?'selected':''}>Prompt: member chooses when to update</option><option value="force" ${s.update_mode==='force'?'selected':''}>Force: apply updates automatically</option></select></label>${f('note','Note shown above the server list')}${f('maintenance','Maintenance banner (blank hides it)')}${a('about','About text')}${f('support_contact','Support contact')}<h3 style="width:100%;margin:8px 0 0">App update</h3>${f('version_code','Latest version code','number')}${f('version_name','Latest version name')}<label class="fl">Required<select name="required"><option value="false" ${s.required!=='true'?'selected':''}>Optional</option><option value="true" ${s.required==='true'?'selected':''}>Required</option></select></label>${f('apk_url','APK download link')}${f('sha256','APK sha256')}${f('size_bytes','APK size in bytes','number')}${a('release_notes','Release notes')}<button>Save and publish</button></form></main>`}
+async function render(){
+  if(!K){$('#app').innerHTML=`<form class="login" data-f="login" style="display:block;border:0"><h1>Monarch Admin</h1><input type="password" name="k" placeholder="Admin key" required><button>Sign in</button></form>`;return}
+  if(tab==='info')return renderInfo();
+  let rows=[];try{rows=await api('GET','/list/'+tab)}catch(e){if(e.message==='Forbidden'){localStorage.removeItem('ak');K='';return render()}alert(e.message)}
+  ROWS=rows;const cols=COLS[tab],key=cols[0];
+  $('#app').innerHTML=head()+`<main>${FORMS[tab]||''}<div class="wrap"><table><tr>${cols.map(c=>`<th>${c.replace(/_/g,' ')}</th>`).join('')}${ACTS[tab]?'<th></th>':''}</tr>${rows.map(r=>`<tr>${cols.map(c=>`<td>${esc(fmt(c,r[c]))}</td>`).join('')}${ACTS[tab]?`<td>${ACTS[tab].map(([a,l])=>`<button class="sm" data-a="${a}" data-id="${esc(r[key])}">${l}</button>`).join('')}</td>`:''}</tr>`).join('')||`<tr><td colspan="9">Nothing here yet</td></tr>`}</table></div></main>`;
+}
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]');if(!b)return;const{a,id}=b.dataset;try{
+ if(a==='tab')tab=id;
+ else if(a==='out'){localStorage.removeItem('ak');K=''}
+ else if(a==='del'){if(!confirm('Delete this item?'))return;await api('DELETE','/'+tab+'/'+encodeURIComponent(id))}
+ else if(a==='edit'){const t=prompt('Membership: standard, premium or diamond (blank keeps current)'),p=prompt('Price in Rand (0 = members only, blank keeps current)');await api('PATCH','/files/'+id,{tier:t||undefined,price:p===''||p===null?undefined:p})}
+ else if(a==='sedit'||a==='nedit'){const r=ROWS.find(x=>String(x[COLS[tab][0]])===id);const f=document.querySelector('form[data-f]');for(const k in r)if(f[k]&&k!=='config'||k==='config'&&f.config)f[k].value=r[k]??'';f.scrollIntoView({behavior:'smooth'});return}
+ else if(a==='stog')await api('POST','/servers/'+encodeURIComponent(id)+'/toggle');
+ else if(a==='days'){const d=prompt('Days to add');if(d)await api('PATCH','/users/'+id,{add_days:d})}
+ else if(a==='tier'){const t=prompt('standard, premium or diamond');if(t)await api('PATCH','/users/'+id,{tier:t})}
+ else if(a==='ban')await api('PATCH','/users/'+id,{toggle_ban:true});
+ else if(a==='dev'){if(confirm('Unlock this account so it can sign in on a new device?'))await api('PATCH','/users/'+id,{reset_device:true})}
+ else if(a==='plan'){const p=prompt('Price in Rand'),d=prompt('Days of access'),k=prompt('Perks separated by |');await api('PUT','/plans/'+id,{price:p,days:d,perks:k})}
+ else if(a==='reply'){const r=prompt('Reply to member');if(r)await api('POST','/tickets/'+id+'/reply',{reply:r})}
+}catch(err){alert(err.message)}render()});
+document.addEventListener('submit',async e=>{e.preventDefault();const f=e.target,n=f.dataset.f;try{
+ if(n==='login'){K=f.k.value;localStorage.ak=K}
+ else if(n==='settings'){await api('PUT','/settings',Object.fromEntries(new FormData(f)));alert('Saved and published')}
+ else if(n==='files')await api('POST','/files',new FormData(f),true);
+ else{await api('POST','/'+n,Object.fromEntries(new FormData(f)));f.reset()}
+}catch(err){alert(err.message)}render()});
+render();
+</script></body></html>
