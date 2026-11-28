@@ -8,6 +8,9 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: monarch-app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,11 +38,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: monarch-apk
-          path: Monarch.apk
+          path: monarch-app/Monarch.apk
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "v1.0.${{ github.run_number }}" Monarch.apk \
             --title "Monarch build ${{ github.run_number }}" \
-            --notes "Monarch Android build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Download Monarch.apk below and install it."
+            --notes "Monarch Android build ${{ github.run_number }}. Download Monarch.apk below and install it."
