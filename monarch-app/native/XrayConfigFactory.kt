@@ -1,0 +1,303 @@
+package com.kanairy.monarch.vpn
+
+import android.net.Uri
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Monarch normal-Xray importer.
+ *
+ * It accepts full Xray JSON plus common normal VLESS, VMess and Trojan share links.
+ * It intentionally does not add custom payload/injection behavior.
+ */
+object XrayConfigFactory {
+    private const val LOCAL_SOCKS_PORT = 10808
+
+    data class Parsed(val label: String, val configJson: String)
+
+    fun parse(input: String, requestedLabel: String = ""): Parsed {
+        val value = input.trim()
+        require(value.isNotBlank()) { "Paste an Xray JSON config or supported VPN share link." }
+        return when {
+            value.startsWith("{") -> {
+                val normalized = normalizeRawJson(value)
+                Parsed(requestedLabel.trim().ifBlank { "Local Xray Test" }, normalized)
+            }
+            value.startsWith("vless://", ignoreCase = true) -> fromVless(value, requestedLabel)
+            value.startsWith("vmess://", ignoreCase = true) -> fromVmess(value, requestedLabel)
+            value.startsWith("trojan://", ignoreCase = true) -> fromTrojan(value, requestedLabel)
+            else -> throw IllegalArgumentException(
+                "Monarch accepts full Xray JSON or normal vless://, vmess:// and trojan:// links."
+            )
+        }
+    }
+
+    private fun normalizeRawJson(raw: String): String {
+        val root = JSONObject(raw)
+        val outbounds = root.optJSONArray("outbounds")
+        require(outbounds != null && outbounds.length() > 0) { "The JSON config has no outbounds." }
+        ensureLocalSocks(root)
+        if (!root.has("log")) root.put("log", JSONObject().put("loglevel", "warning"))
+        return root.toString()
+    }
+
+    private fun fromVless(link: String, requestedLabel: String): Parsed {
+        val uri = Uri.parse(link)
+        val uuid = uri.userInfo?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty()
+        val port = uri.port.takeIf { it in 1..65535 } ?: 443
+        require(uuid.isNotBlank()) { "VLESS link has no UUID/user ID." }
+        require(host.isNotBlank()) { "VLESS link has no server host." }
+
+        val network = query(uri, "type").ifBlank { "tcp" }.lowercase()
+        val security = query(uri, "security").ifBlank { "none" }.lowercase()
+        val encryption = query(uri, "encryption").ifBlank { "none" }
+        val flow = query(uri, "flow")
+        val sni = query(uri, "sni").ifBlank { host }
+        val fingerprint = query(uri, "fp").ifBlank { "chrome" }
+        val allowInsecure = boolQuery(uri, "allowInsecure") || boolQuery(uri, "insecure")
+        val hostHeader = query(uri, "host")
+        val path = query(uri, "path").ifBlank { "/" }
+        val alpn = query(uri, "alpn")
+        val serviceName = query(uri, "serviceName").ifBlank { query(uri, "service_name") }
+        val labelFromLink = uri.fragment?.let(Uri::decode).orEmpty().trim()
+        val label = requestedLabel.trim().ifBlank { labelFromLink.ifBlank { "Local VLESS Test" } }
+
+        require(security == "none" || security == "tls") {
+            "The Monarch quick VLESS importer supports security=none or security=tls. Paste full Xray JSON for other security modes."
+        }
+
+        val user = JSONObject()
+            .put("id", uuid)
+            .put("encryption", encryption)
+            .put("level", 8)
+        if (flow.isNotBlank()) user.put("flow", flow)
+
+        val outbound = JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "vless")
+            .put("settings", JSONObject().put("vnext", JSONArray().put(
+                JSONObject()
+                    .put("address", host)
+                    .put("port", port)
+                    .put("users", JSONArray().put(user))
+            )))
+            .put("streamSettings", streamSettings(
+                network = network,
+                security = security,
+                sni = sni,
+                fingerprint = fingerprint,
+                allowInsecure = allowInsecure,
+                hostHeader = hostHeader,
+                path = path,
+                alpn = alpn,
+                serviceName = serviceName,
+            ))
+
+        return buildResult(label, outbound)
+    }
+
+    private fun fromVmess(link: String, requestedLabel: String): Parsed {
+        val encoded = link.substringAfter("vmess://").substringBefore('#').trim()
+        require(encoded.isNotBlank()) { "VMess link is empty." }
+        val json = JSONObject(decodeBase64(encoded))
+
+        val host = json.optString("add").trim()
+        val port = json.optString("port").toIntOrNull() ?: json.optInt("port", 443)
+        val id = json.optString("id").trim()
+        require(host.isNotBlank()) { "VMess link has no server host." }
+        require(port in 1..65535) { "VMess link has an invalid port." }
+        require(id.isNotBlank()) { "VMess link has no user ID." }
+
+        val network = json.optString("net", "tcp").ifBlank { "tcp" }.lowercase()
+        val tlsRaw = json.optString("tls").lowercase()
+        val security = if (tlsRaw in setOf("tls", "1", "true")) "tls" else "none"
+        val sni = firstNonBlank(json.optString("sni"), json.optString("serverName"), host)
+        val fingerprint = firstNonBlank(json.optString("fp"), "chrome")
+        val hostHeader = json.optString("host")
+        val path = json.optString("path").ifBlank { "/" }
+        val alpn = json.optString("alpn")
+        val serviceName = firstNonBlank(json.optString("serviceName"), json.optString("service_name"), if (network == "grpc") path.trimStart('/') else "")
+        val label = requestedLabel.trim().ifBlank {
+            firstNonBlank(json.optString("ps"), "Local VMess Test")
+        }
+        val alterId = json.optString("aid").toIntOrNull() ?: json.optInt("aid", 0)
+        val cipher = firstNonBlank(json.optString("scy"), json.optString("security"), "auto")
+
+        val user = JSONObject()
+            .put("id", id)
+            .put("alterId", alterId)
+            .put("security", cipher)
+            .put("level", 8)
+
+        val outbound = JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "vmess")
+            .put("settings", JSONObject().put("vnext", JSONArray().put(
+                JSONObject()
+                    .put("address", host)
+                    .put("port", port)
+                    .put("users", JSONArray().put(user))
+            )))
+            .put("streamSettings", streamSettings(
+                network = network,
+                security = security,
+                sni = sni,
+                fingerprint = fingerprint,
+                allowInsecure = false,
+                hostHeader = hostHeader,
+                path = path,
+                alpn = alpn,
+                serviceName = serviceName,
+            ))
+
+        return buildResult(label, outbound)
+    }
+
+    private fun fromTrojan(link: String, requestedLabel: String): Parsed {
+        val uri = Uri.parse(link)
+        val password = uri.userInfo?.let(Uri::decode)?.trim().orEmpty()
+        val host = uri.host?.trim().orEmpty()
+        val port = uri.port.takeIf { it in 1..65535 } ?: 443
+        require(password.isNotBlank()) { "Trojan link has no password." }
+        require(host.isNotBlank()) { "Trojan link has no server host." }
+
+        val network = query(uri, "type").ifBlank { "tcp" }.lowercase()
+        val security = query(uri, "security").ifBlank { "tls" }.lowercase()
+        require(security == "none" || security == "tls") {
+            "The Monarch quick Trojan importer supports security=none or security=tls. Paste full Xray JSON for other security modes."
+        }
+        val sni = query(uri, "sni").ifBlank { host }
+        val fingerprint = query(uri, "fp").ifBlank { "chrome" }
+        val allowInsecure = boolQuery(uri, "allowInsecure") || boolQuery(uri, "insecure")
+        val hostHeader = query(uri, "host")
+        val path = query(uri, "path").ifBlank { "/" }
+        val alpn = query(uri, "alpn")
+        val serviceName = query(uri, "serviceName").ifBlank { query(uri, "service_name") }
+        val labelFromLink = uri.fragment?.let(Uri::decode).orEmpty().trim()
+        val label = requestedLabel.trim().ifBlank { labelFromLink.ifBlank { "Local Trojan Test" } }
+
+        val outbound = JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "trojan")
+            .put("settings", JSONObject().put("servers", JSONArray().put(
+                JSONObject()
+                    .put("address", host)
+                    .put("port", port)
+                    .put("password", password)
+                    .put("level", 8)
+            )))
+            .put("streamSettings", streamSettings(
+                network = network,
+                security = security,
+                sni = sni,
+                fingerprint = fingerprint,
+                allowInsecure = allowInsecure,
+                hostHeader = hostHeader,
+                path = path,
+                alpn = alpn,
+                serviceName = serviceName,
+            ))
+
+        return buildResult(label, outbound)
+    }
+
+    private fun streamSettings(
+        network: String,
+        security: String,
+        sni: String,
+        fingerprint: String,
+        allowInsecure: Boolean,
+        hostHeader: String,
+        path: String,
+        alpn: String,
+        serviceName: String,
+    ): JSONObject {
+        require(network in setOf("tcp", "ws", "grpc")) {
+            "The Monarch quick importer supports tcp, ws and grpc. Paste full Xray JSON for '$network'."
+        }
+        val stream = JSONObject().put("network", network).put("security", security)
+        if (security == "tls") {
+            val tls = JSONObject()
+                .put("serverName", sni)
+                .put("allowInsecure", allowInsecure)
+                .put("fingerprint", fingerprint)
+            if (alpn.isNotBlank()) {
+                tls.put("alpn", JSONArray(alpn.split(',').map { it.trim() }.filter { it.isNotBlank() }))
+            }
+            stream.put("tlsSettings", tls)
+        }
+        when (network) {
+            "ws" -> {
+                val headers = JSONObject()
+                if (hostHeader.isNotBlank()) headers.put("Host", hostHeader)
+                stream.put("wsSettings", JSONObject().put("path", path).put("headers", headers))
+            }
+            "grpc" -> stream.put("grpcSettings", JSONObject().put("serviceName", serviceName))
+            "tcp" -> Unit
+        }
+        return stream
+    }
+
+    private fun buildResult(label: String, outbound: JSONObject): Parsed {
+        val root = JSONObject()
+            .put("log", JSONObject().put("loglevel", "warning"))
+            .put("inbounds", JSONArray())
+            .put("outbounds", JSONArray()
+                .put(outbound)
+                .put(JSONObject().put("tag", "direct").put("protocol", "freedom").put("settings", JSONObject()))
+                .put(JSONObject().put("tag", "block").put("protocol", "blackhole").put("settings", JSONObject())))
+            .put("routing", JSONObject()
+                .put("domainStrategy", "AsIs")
+                .put("rules", JSONArray()
+                    .put(JSONObject().put("type", "field").put("ip", JSONArray().put("geoip:private")).put("outboundTag", "direct"))))
+            .put("remarks", label)
+        ensureLocalSocks(root)
+        return Parsed(label, root.toString())
+    }
+
+    private fun ensureLocalSocks(root: JSONObject) {
+        val inbounds = root.optJSONArray("inbounds") ?: JSONArray().also { root.put("inbounds", it) }
+        var found = false
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(i) ?: continue
+            if (inbound.optInt("port", -1) == LOCAL_SOCKS_PORT) {
+                require(inbound.optString("protocol", "").equals("socks", ignoreCase = true)) {
+                    "Port 10808 is already occupied by a non-SOCKS inbound."
+                }
+                inbound.put("listen", "127.0.0.1")
+                val settings = inbound.optJSONObject("settings") ?: JSONObject().also { inbound.put("settings", it) }
+                settings.put("auth", "noauth")
+                settings.put("udp", true)
+                found = true
+            }
+        }
+        if (!found) {
+            inbounds.put(JSONObject()
+                .put("listen", "127.0.0.1")
+                .put("port", LOCAL_SOCKS_PORT)
+                .put("protocol", "socks")
+                .put("settings", JSONObject().put("auth", "noauth").put("udp", true))
+                .put("tag", "safekeep-socks"))
+        }
+    }
+
+    private fun decodeBase64(value: String): String {
+        val padded = value + "=".repeat((4 - value.length % 4) % 4)
+        val bytes = runCatching { Base64.decode(padded, Base64.DEFAULT) }.getOrElse {
+            Base64.decode(padded, Base64.URL_SAFE or Base64.NO_WRAP)
+        }
+        return bytes.toString(Charsets.UTF_8)
+    }
+
+    private fun query(uri: Uri, key: String): String = runCatching {
+        uri.getQueryParameter(key)?.trim().orEmpty()
+    }.getOrDefault("")
+
+    private fun boolQuery(uri: Uri, key: String): Boolean =
+        query(uri, key).lowercase() in setOf("1", "true", "yes")
+
+    private fun firstNonBlank(vararg values: String): String =
+        values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+}

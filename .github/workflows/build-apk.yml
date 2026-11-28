@@ -8,6 +8,9 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: monarch-app
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,6 +27,14 @@ jobs:
           cp icon-only.png assets/
       - run: npm install
       - run: npx cap add android
+      - name: Download VPN engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download engine --pattern monarch-engine.zip --repo ${{ github.repository }} || { echo "Create a release tagged engine and attach monarch-engine.zip"; exit 1; }
+          unzip -q monarch-engine.zip -d engine
+      - name: Add VPN engine to the Android project
+        run: python3 native/setup_android.py
       - name: Allow return from Google sign-in
         run: |
           sed -i 's#</activity>#<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="monarch"/></intent-filter></activity>#' android/app/src/main/AndroidManifest.xml
@@ -35,11 +46,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: monarch-apk
-          path: Monarch.apk
+          path: monarch-app/Monarch.apk
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v1.0.${{ github.run_number }}" Monarch.apk \
+          gh release create "v1.1.${{ github.run_number }}" Monarch.apk \
             --title "Monarch build ${{ github.run_number }}" \
-            --notes "Monarch Android build ${{ github.run_number }} from commit ${GITHUB_SHA::7}. Download Monarch.apk below and install it."
+            --notes "Monarch Android build ${{ github.run_number }}. Download Monarch.apk below and install it."

@@ -67,3 +67,10 @@ input:focus,textarea:focus{border-color:rgba(255,255,255,.8)}
 .ok{color:#fff}.bad{color:#ff8a8a}
 .banner{border:1px dashed rgba(255,255,255,.5);border-radius:var(--r);padding:12px 16px;font-size:14px}
 .log{display:grid;gap:2px;padding:10px 0;border-bottom:1px solid var(--line)}.log:last-child{border-bottom:0}
+
+.vpn{display:grid;justify-items:center;gap:6px;padding:12px 0 6px;text-align:center}
+.pwr{position:relative;width:200px;height:200px;border-radius:50%;border:1px solid rgba(255,255,255,.22);background:radial-gradient(circle at 35% 25%,rgba(255,255,255,.22),rgba(255,255,255,.04) 55%),#0b0b0c;color:#fff;display:grid;place-content:center;gap:2px;cursor:pointer;box-shadow:0 0 0 14px rgba(255,255,255,.04),0 0 0 15px rgba(255,255,255,.09),0 30px 70px rgba(0,0,0,.7);transition:.35s}
+.pwr .pw{font:500 27px var(--serif)}.pwr .ps{font-size:13px;color:var(--mut)}
+.pwr.on{background:linear-gradient(180deg,#fff,#d9d9de);color:#000;box-shadow:0 0 0 14px rgba(255,255,255,.1),0 0 70px rgba(255,255,255,.35)}.pwr.on .ps{color:rgba(0,0,0,.55)}
+.pwr.busy{animation:pulse 1.6s ease-in-out infinite}.pwr:active{transform:scale(.97)}
+.vpn-line{font:500 19px var(--serif);margin-top:18px}.vpn-time{font-variant-numeric:tabular-nums;min-height:20px}

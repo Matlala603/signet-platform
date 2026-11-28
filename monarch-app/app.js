@@ -36,7 +36,7 @@ const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{re
 const P=Object.assign({reconnect:true,updates:true,alerts:true,optimizer:true,network:null,server:null},store.get('mp',{}));
 const savePrefs=()=>store.set('mp',P);
 const log=m=>store.set('ml',[{t:Date.now(),m},...store.get('ml',[])].slice(0,100));
-const tk=localStorage.getItem('mt');const S={loadErr:null,token:tk&&tk.length>30?tk:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
+const tk=localStorage.getItem('mt');const S={vpn:{state:'idle',message:'',uptimeMs:0,label:''},loadErr:null,token:tk&&tk.length>30?tk:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
 let toastT;const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('show'),3200)};
 
 async function api(p,o={}){
@@ -69,7 +69,8 @@ let alerted=false;
 function alerts(){if(alerted||!P.alerts||!S.me)return;const ms=new Date(S.me.expires_at)-Date.now();
   if(ms<=0){toast('Your membership has ended. Choose a plan in Account');alerted=true}
   else if(ms<864e5){toast('Your membership ends in under 24 hours');alerted=true}}
-function out(silent){S.token='';S.me=null;localStorage.removeItem('mt');alerted=false;if(!silent)log('Signed out');render()}
+function out(silent){try{const V=PL('MonarchVpn');if(V)V.disconnect()}catch{}
+  S.token='';S.me=null;localStorage.removeItem('mt');alerted=false;if(!silent)log('Signed out');render()}
 
 /* ---------- views ---------- */
 const row=(icon,t,sub,right,attr='')=>`<div class="rw ${attr?'link':''}" ${attr}><span class="ri">${ic(icon,20)}</span><div class="rt"><b>${t}</b><span class="mut sm">${sub||''}</span></div>${right||''}</div>`;
@@ -79,6 +80,11 @@ const subTop=(t,back='')=>`<div class="top"><button class="ib" data-a="sub" data
 const welcome=()=>`<div class="veil"><div class="welcome"><div class="mark">${logo(78)}</div><h2>Welcome to Monarch</h2><p class="free">Your first 3 days are free</p><p class="mut">Step inside and enjoy a full Standard membership, on us. Every library, every lane, every privilege. Taste the luxury, then decide.</p><button class="btn primary" data-a="wel">Enter Monarch</button><p class="foot" style="margin:6px 0 0">Creators: KanAIRY x sir yawti</p></div></div>`;
 const authV=()=>`<div class="auth"><div class="mark">${logo(78)}</div><h1 class="brand">Monarch</h1><p class="mut">${S.step==='email'?'Sign in with your email':'Enter the 6-digit code sent to '+esc(S.email)}</p>${S.step==='email'?'<input id="em" type="email" placeholder="you@email.com" autocomplete="email">':'<input id="cd" inputmode="numeric" maxlength="6" placeholder="000000">'}<button class="btn primary" data-a="${S.step==='email'?'send':'verify'}">${S.step==='email'?'Send code':'Verify and enter'}</button>${S.step==='email'?`<p class="mut sm" style="margin:0">or</p><button class="btn" data-a="google">${ic('google',18)} Continue with Google</button>`:''}${S.step==='code'?'<button class="link" data-a="back">Use a different email</button>':''}<p class="foot">Creators: KanAIRY x sir yawti</p></div>`;
 const top=()=>`<div class="top">${logo(30)}<span class="wm">Monarch</span></div>`;
+const fmtUp=ms=>{const t=Math.floor((ms||0)/1000);return[Math.floor(t/3600),Math.floor(t%3600/60),t%60].map(n=>String(n).padStart(2,'0')).join(':')};
+function vpnHero(sv){const v=S.vpn,st=v.state,on=st==='connected',busy=st==='starting';
+  const word=on?'Disconnect':busy?'Connecting':'Connect';
+  const line=on?'Connected':busy?(v.message||'Connecting'):st==='error'?(v.message||'Connection failed'):'Not connected';
+  return `<div class="vpn"><button class="pwr ${on?'on':''} ${busy?'busy':''}" data-a="vpn" aria-label="${word}"><span class="pw">${word}</span><span class="ps">Tap</span></button><p class="vpn-line ${st==='error'?'bad':''}">${esc(line)}</p><p class="mut sm vpn-time">${on?fmtUp(v.uptimeMs):'&nbsp;'}</p><p class="mut sm">${sv?esc(sv.name):'No server selected'}</p><button class="link" data-a="tab" data-t="servers">${sv?'Change server':'Choose a server'}</button></div>`}
 const memCard=()=>`<div class="card mem"><div class="row"><span class="tag">${esc(S.me.tier)}</span><span class="mut sm">${S.me.active?'Active':'Expired'}</span></div><div class="timer tm" data-exp="${esc(S.me.expires_at)}"></div><div class="mut sm">Time left on your membership</div></div>`;
 function fileCard(f){
   const R=['heart','flame','star'].map(k=>`<button class="react ${f.mine.includes(k)?'on':''}" data-a="react" data-id="${f.id}" data-k="${k}">${ic(k,16)}<span>${f.reacts[k]||0}</span></button>`).join('');
@@ -86,11 +92,11 @@ function fileCard(f){
   return `<div class="card"><div class="row"><h3>${esc(f.title)}</h3><span class="tag">${esc(f.tier)}</span></div>${f.description?`<p class="mut sm">${esc(f.description)}</p>`:''}<div class="row"><span class="mut sm">${size(f.size)}</span><div class="reacts">${R}</div></div>${cta}</div>`}
 const files=l=>l.length?l.map(fileCard).join(''):'<div class="empty">Nothing here yet. New drops appear as soon as they are released.</div>';
 function srvCard(s){const sel=P.server===s.id,loc=[s.city,s.country].filter(Boolean).join(', ');
-  return `<div class="card srv ${sel?'sel':''}"><div class="row"><div><h3>${esc(s.name)}</h3><span class="mut sm">${esc(loc)}${loc?' - ':''}${esc(s.protocol)}</span></div><span class="tag">${esc(s.package_id)}</span></div>${s.locked?`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} Upgrade to unlock</button>`:`<div class="btns"><button class="btn sm ${sel?'primary':''}" data-a="pick" data-id="${esc(s.id)}">${sel?ic('check',16)+' Selected':'Select'}</button><button class="btn sm" data-a="cp" data-id="${esc(s.id)}">${ic('copy',16)} Copy profile</button></div>`}</div>`}
+  return `<div class="card srv ${sel?'sel':''}"><div class="row"><div><h3>${esc(s.name)}</h3><span class="mut sm">${esc(loc)}${loc?' - ':''}${esc(s.protocol)}</span></div><span class="tag">${esc(s.package_id)}</span></div>${s.locked?`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} Upgrade to unlock</button>`:`<div class="btns"><button class="btn sm ${sel?'primary':''}" data-a="pick" data-id="${esc(s.id)}">${sel?ic('check',16)+' Selected':'Select'}</button><button class="btn sm" data-a="vpnto" data-id="${esc(s.id)}">${ic('bolt',16)} Connect</button><button class="btn sm" style="flex:0 0 46px;padding:10px 0" data-a="cp" data-id="${esc(s.id)}" aria-label="Copy profile">${ic('copy',16)}</button></div>`}</div>`}
 
 const TAB={
 home(){const sv=S.srv.servers.find(s=>s.id===P.server);
-  return `${top()}<div class="scr">${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${memCard()}${sv?`<div class="card"><div class="row"><div><span class="mut sm">Selected server</span><h3>${esc(sv.name)}</h3></div><button class="btn sm" style="width:auto" data-a="tab" data-t="servers">Change</button></div></div>`:''}
+  return `${top()}<div class="scr">${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}${memCard()}
   ${S.news.length?'<h2 class="sec">Announcements</h2>'+S.news.slice(0,3).map(n=>`<div class="card"><h3>${esc(n.title)}</h3><p class="mut">${esc(n.body)}</p></div>`).join(''):''}
   <h2 class="sec">Latest drops</h2>${files(S.files.slice(0,5))}</div>`},
 library(){const l=S.files.filter(f=>S.filter==='all'||f.tier===S.filter);
@@ -139,6 +145,20 @@ async function diag(){S.diag=null;render();const r=[];let t=performance.now();
   r.push(['Server list','Revision '+S.srv.revision+', '+S.srv.servers.length+' servers',S.srv.servers.length?1:0],['App version',VER.name+' (build '+VER.code+')',1]);S.diag=r;log('Ran diagnostics');render()}
 async function chkupd(){S.upd=null;render();try{S.upd=await api('/api/v1/app/update');log('Checked for updates')}catch(e){S.upd={error:e.message}}render()}
 async function pay(kind,ref,coupon){const r=await api('/api/pay',{method:'POST',body:{kind,ref,coupon}});if(r.done){toast('Applied. Enjoy Monarch');await load();return}log('Opened secure payment');window.open(r.url,'_system')}
+async function connectVpn(id){
+  const B=PL('MonarchVpn');if(!B)throw new Error('Connecting works in the installed Monarch app');
+  if(!S.me.active)throw new Error('Your membership has ended. Choose a plan in Account');
+  let s=S.srv.servers.find(x=>x.id===(id||P.server)&&!x.locked&&x.config_json);if(!s)s=autoPick();
+  if(!s)throw new Error('No server is available for your plan');
+  P.server=s.id;savePrefs();S.vpn={state:'starting',message:'Starting',uptimeMs:0,label:s.name};render();
+  try{await B.connect({config:s.config_json,label:s.name});log('Connecting to '+s.name)}
+  catch(e){S.vpn={state:'error',message:e.message||'Could not connect',uptimeMs:0,label:''};render();throw e}}
+async function pollVpn(){const B=PL('MonarchVpn');if(!B)return;
+  try{const st=await B.status();const ch=st.state!==S.vpn.state||st.message!==S.vpn.message;S.vpn=st;if(ch)log('VPN '+st.state+(st.message?': '+st.message:''));
+    if(ch&&S.me&&!S.sub&&(S.tab==='home'||S.tab==='servers'))render();
+    else if(st.state==='connected'){const e=document.querySelector('.vpn-time');if(e)e.textContent=fmtUp(st.uptimeMs)}}catch{}}
+setInterval(pollVpn,1000);
+setInterval(async()=>{if(S.vpn.state!=='connected'||!S.token)return;try{S.me=await api('/api/me');if(!S.me.active){await PL('MonarchVpn').disconnect();toast('Your membership has ended')}}catch{}},60000);
 async function pollGoogle(st){const end=Date.now()+18e4;
   while(S.gstate===st&&Date.now()<end){await new Promise(r=>setTimeout(r,2000));
     try{const r=await api('/api/auth/google/claim',{method:'POST',body:{state:st}});if(r.pending)continue;S.gstate=null;try{const B=PL('Browser');if(B)await B.close()}catch{}S.token=r.token;localStorage.setItem('mt',r.token);S.me=r.user;log('Signed in with Google');render();load();return}
@@ -159,6 +179,8 @@ const A={
  async refresh(){await loadServers();render();toast('Server list updated')},
  async cp(d){const s=S.srv.servers.find(x=>x.id===d.id);await navigator.clipboard.writeText(s.config_json);toast('Profile copied');log('Copied profile '+d.id)},
  filter(d){S.filter=d.t;render()},
+ async vpn(){const st=S.vpn.state;if(st==='connected'||st==='starting'){await PL('MonarchVpn').disconnect();return}await connectVpn()},
+ vpnto(d){return connectVpn(d.id)},
  async react(d){await api(`/api/files/${d.id}/react`,{method:'POST',body:{kind:d.k}});S.files=await api('/api/files');render()},
  async dl(d){const r=await api(`/api/files/${d.id}/link`);log('Download started');window.open(r.url,'_system')},
  buy(d){return pay('file',d.id)},
@@ -170,5 +192,5 @@ const A={
 document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]');if(!t||!A[t.dataset.a])return;try{await A[t.dataset.a](t.dataset,t)}catch(err){toast(err.message)}});
 document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
-render();if(S.token)load();
+render();if(S.token)load();pollVpn();
 })();
