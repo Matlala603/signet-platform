@@ -129,9 +129,7 @@ class FriendLibv2rayBridge private constructor(
                 val stopLoopMethod = local.javaClass.methods.firstOrNull {
                     it.name == "stopLoop" && it.parameterTypes.isEmpty()
                 }
-                if (stopLoopMethod != null) {
-                    stopLoopMethod.invoke(local)
-                }
+                stopLoopMethod?.invoke(local)
             } catch (t: Throwable) {
                 Log.w(TAG, "Monarch libv2ray stop failed", t)
             } finally {
