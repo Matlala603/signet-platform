@@ -52,9 +52,9 @@ async function api(p,o={}){
   if(r.status===401&&S.token&&p.indexOf('/auth/')<0)out(true);
   if(!r.ok)throw new Error(j.error||'Request failed');return j}
 async function device(){
-  const D=window.Capacitor&&window.Capacitor.Plugins&&window.Capacitor.Plugins.Device;
-  try{if(D){const[a,b]=await Promise.all([D.getId(),D.getInfo()]);return{id:a.identifier||a.uuid,model:b.model,manufacturer:b.manufacturer}}}catch{}
-  let id=localStorage.getItem('mdev');if(!id){id=crypto.randomUUID();localStorage.setItem('mdev',id)}return{id,model:'web',manufacturer:'web'}}
+  const D=PL('Device');
+  try{if(D){const[a,b]=await Promise.all([D.getId(),D.getInfo()]);return{id:a.identifier||a.uuid,model:b.model,manufacturer:b.manufacturer,osVersion:b.osVersion,platform:b.platform,appVersion:VER.name}}}catch{}
+  let id=localStorage.getItem('mdev');if(!id){id=crypto.randomUUID();localStorage.setItem('mdev',id)}return{id,model:'web',manufacturer:'web',osVersion:'',platform:'web',appVersion:VER.name}}
 
 /* ---------- data ---------- */
 async function load(){
@@ -74,15 +74,12 @@ function alerts(){if(alerted||!P.alerts||!S.me)return;const ms=new Date(S.me.exp
   if(ms<=0){toast('Your membership has ended. Choose a plan in Account');alerted=true}
   else if(ms<864e5){toast('Your membership ends in under 24 hours');alerted=true}}
 function out(silent){try{const V=PL('MonarchVpn');if(V)V.disconnect()}catch{}
-  localStorage.removeItem('mc');S.token='';S.me=null;S.offline=false;localStorage.removeItem('mt');alerted=false;if(!silent)log('Signed out');render()}
-
-/* ---------- views ---------- */
+  localStorage.removeItem('mc');localStorage.removeItem('mt');S.token='';S.me=null;S.offline=false;alerted=false;S.loadErr=null;if(silent){render();register()}else render()}
 const row=(icon,t,sub,right,attr='')=>`<div class="rw ${attr?'link':''}" ${attr}><span class="ri">${ic(icon,20)}</span><div class="rt"><b>${t}</b><span class="mut sm">${sub||''}</span></div>${right||''}</div>`;
 const tgl=k=>`<button class="tgl ${P[k]?'on':''}" data-a="tg" data-k="${k}" aria-label="Toggle"><i></i></button>`;
 const nav=(icon,t,sub,s)=>row(icon,t,sub,ic('chev',18),`data-a="sub" data-s="${s}"`);
 const subTop=(t,back='')=>`<div class="top"><button class="ib" data-a="sub" data-s="${back}" aria-label="Back">${ic('back',20)}</button><span class="wm">${t}</span></div>`;
-const welcome=()=>`<div class="veil"><div class="welcome"><div class="mark">${logo(78)}</div><h2>Welcome to Monarch</h2><p class="free">Your first 3 days are free</p><p class="mut">Step inside and enjoy a full Standard membership, on us. Every library, every lane, every privilege. Taste the luxury, then decide.</p><button class="btn primary" data-a="wel">Enter Monarch</button><p class="foot" style="margin:6px 0 0">Creators: KanAIRY x sir yawti</p></div></div>`;
-const authV=()=>`<div class="auth"><div class="mark">${logo(78)}</div><h1 class="brand">Monarch</h1><p class="mut">${S.step==='email'?'Sign in with your email':'Enter the 6-digit code sent to '+esc(S.email)}</p>${S.step==='email'?'<input id="em" type="email" placeholder="you@email.com" autocomplete="email">':'<input id="cd" inputmode="numeric" maxlength="6" placeholder="000000">'}<button class="btn primary" data-a="${S.step==='email'?'send':'verify'}">${S.step==='email'?'Send code':'Verify and enter'}</button>${S.step==='email'?`<p class="mut sm" style="margin:0">or</p><button class="btn" data-a="google">${ic('google',18)} Continue with Google</button>`:''}${S.step==='code'?'<button class="link" data-a="back">Use a different email</button>':''}<p class="foot">Creators: KanAIRY x sir yawti</p></div>`;
+const welcome=()=>`<div class="veil"><div class="welcome"><div class="mark">${logo(78)}</div><h2>Welcome to Monarch</h2><p class="free">Your first 3 days are free</p><p class="mut">Step inside and enjoy a full Standard membership, on us. Every library, every lane, every privilege. Taste the luxury, then decide.</p><p class="mut sm">Monarch recognises your phone, its model and Android version, to run your free trial and membership.</p><button class="btn primary" data-a="wel">Enter Monarch</button><p class="foot" style="margin:6px 0 0">Creators: KanAIRY x sir yawti</p></div></div>`;
 const top=()=>`<div class="top">${logo(30)}<span class="wm">Monarch</span></div>`;
 const fmtUp=ms=>{const t=Math.floor((ms||0)/1000);return[Math.floor(t/3600),Math.floor(t%3600/60),t%60].map(n=>String(n).padStart(2,'0')).join(':')};
 function vpnHero(sv){const v=S.vpn,st=v.state,on=st==='connected',busy=st==='starting';
@@ -111,12 +108,12 @@ servers(){const nets=S.srv.networks,l=S.srv.servers.filter(s=>!P.network||s.netw
   ${nets.length?`<div class="chips"><button class="chip ${!P.network?'on':''}" data-a="net" data-id="">All networks</button>${nets.map(n=>`<button class="chip ${P.network===n.id?'on':''}" data-a="net" data-id="${esc(n.id)}">${esc(n.name)}</button>`).join('')}</div>`:''}
   <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button></div>
   ${l.length?l.map(srvCard).join(''):'<div class="empty">No servers are published for this network yet.</div>'}</div>`},
-account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${row('user','Signed in',esc(S.me.email))}${nav('gear','Settings','Reconnect, updates, network and diagnostics','settings')}</div>
+account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${row('user','This device','Member #'+S.me.id+'. Your trial and membership are linked to this phone')}${nav('gear','Settings','Reconnect, updates, network and diagnostics','settings')}</div>
   <h2 class="sec">Membership plans</h2>${S.plans.map(p=>`<div class="card plan ${p.tier==='diamond'?'dia':''}"><div class="row"><h3>${cap(p.tier)}</h3><b>${money(p.price_cents)} <span class="mut sm">for ${p.days} days</span></b></div><ul>${String(p.perks).split('|').filter(Boolean).map(x=>`<li>${ic('check',14)} ${esc(x)}</li>`).join('')}</ul><button class="btn" data-a="plan" data-t="${p.tier}">Choose ${p.tier}</button></div>`).join('')}
   <input id="cp" placeholder="Coupon code" autocapitalize="characters">
   <h2 class="sec">Support</h2><div class="card"><input id="ts" placeholder="Subject"><textarea id="tm" rows="3" placeholder="How can we help?"></textarea><button class="btn" data-a="ticket">${ic('support',18)} Send message</button></div>
   ${S.tickets.map(t=>`<div class="card"><div class="row"><h3>${esc(t.subject)}</h3><span class="tag">${esc(t.status)}</span></div><p class="mut sm">${esc(t.message)}</p>${t.reply?`<p>${esc(t.reply)}</p>`:''}</div>`).join('')}
-  <button class="btn" data-a="out">${ic('logout',18)} Sign out</button></div>`}};
+  </div>`}};
 const SUB={
 settings(){return `${subTop('Settings')}<div class="scr"><div class="card list">
   ${row('refresh','Auto reconnect','Keep your last server and re-pick the best one if it goes offline',tgl('reconnect'))}
@@ -127,7 +124,7 @@ settings(){return `${subTop('Settings')}<div class="scr"><div class="card list">
   <p class="foot" style="text-align:center;margin:0">${esc(API.replace(/^https?:\/\//,''))}</p></div>`},
 network(){const n=S.srv.networks,o=(id,t,d)=>`<div class="card opt ${(P.network||'')===id?'sel':''}" data-a="net" data-id="${esc(id)}" data-back="1"><div class="row"><div><h3>${esc(t)}</h3><span class="mut sm">${esc(d)}</span></div>${(P.network||'')===id?ic('check',20):''}</div></div>`;
   return `${subTop('Network options','settings')}<div class="scr"><p class="mut" style="padding:0 4px">Servers on the Servers tab are matched to the network you pick.</p>${o('','All networks','Show every published server')}${n.map(x=>o(x.id,x.name,x.detail||x.carrier)).join('')}${n.length?'':'<div class="empty">No networks are published yet. Check the Update center and try again.</div>'}</div>`},
-diagnostics(){return `${subTop('Diagnostics','settings')}<div class="scr">${S.diag?`<div class="card list">${S.diag.map(([t,d,ok])=>row(ok?'check':'info',t,`<span class="${ok?'ok':'bad'}">${esc(d)}</span>`)).join('')}</div>`:'<div class="empty">Running checks...</div>'}<button class="btn" data-a="rundiag">${ic('refresh',18)} Run again</button></div>`},
+diagnostics(){return `${subTop('Diagnostics','settings')}<div class="scr">${S.diag?`<div class="card list">${S.diag.map(([t,d,ok])=>row(ok?'check':'info',t,`<span class="${ok?'ok':'bad'}">${esc(d)}</span>`)).join('')}</div>`:'<div class="empty">Running checks...</div>'}<div class="card"><h3>Engine log</h3><p class="mut sm" style="white-space:pre-wrap;word-break:break-all;font-family:monospace;max-height:260px;overflow:auto">${esc((S.engLog||[]).slice(-40).join('\n')||'Nothing yet. Tap Connect, then open this screen again.')}</p></div><button class="btn" data-a="rundiag">${ic('refresh',18)} Run again</button></div>`},
 logs(){const l=store.get('ml',[]);return `${subTop('Activity logs','settings')}<div class="scr"><div class="card list">${l.map(x=>`<div class="log"><span>${esc(x.m)}</span><span class="mut sm">${new Date(x.t).toLocaleString()}</span></div>`).join('')||'<div class="empty">No activity yet</div>'}</div><button class="btn" data-a="clrlog">Clear logs</button></div>`},
 update(){const u=S.upd;let b='<div class="empty">Checking...</div>';
   if(u){if(u.error)b=`<div class="card"><p>${esc(u.error)}</p></div>`;else if(u.version_code>VER.code)b=`<div class="card"><div class="row"><h3>Version ${esc(u.version_name)}</h3><span class="tag">${u.required?'Required':'Available'}</span></div>${u.release_notes?`<p class="mut">${esc(u.release_notes)}</p>`:''}${u.size_bytes?`<p class="mut sm">${size(u.size_bytes)}</p>`:''}<button class="btn primary" data-a="getupd">${ic('download',18)} Download update</button></div>`;else b=`<div class="card"><p>You are on the latest version (${esc(VER.name)}).</p></div>`}
@@ -136,8 +133,7 @@ about(){return `${subTop('About and support','settings')}<div class="scr"><div c
 const TABS=[['home','Home','home'],['library','Library','library'],['market','Market','market'],['servers','Servers','globe'],['account','Account','user']];
 function render(){
   const root=$('#root');
-  if(!S.token){root.innerHTML=(localStorage.getItem('mw')?'':welcome())+authV();return}
-  if(!S.me){root.innerHTML=`<div class="boot">${logo(84)}${S.loadErr?`<p class="mut">${esc(S.loadErr)}</p><div class="btns" style="width:270px"><button class="btn primary" data-a="retry">Try again</button><button class="btn" data-a="out">Sign out</button></div>`:'<p class="mut">Opening Monarch</p>'}</div>`;return}
+  if(!S.me){root.innerHTML=(localStorage.getItem('mw')?'':welcome())+`<div class="boot">${logo(84)}${S.loadErr?`<p class="mut">${esc(S.loadErr)}</p><div class="btns" style="width:270px"><button class="btn primary" data-a="retry">Try again</button></div>`:'<p class="mut">Opening Monarch</p>'}</div>`;return}
   root.innerHTML=(S.sub?SUB[S.sub]():TAB[S.tab]())+`<nav class="tabs">${TABS.map(([k,l,i])=>`<button class="${!S.sub&&S.tab===k||S.sub&&k==='account'?'on':''}" data-a="tab" data-t="${k}">${ic(i,20)}<span>${l}</span></button>`).join('')}</nav>`;tick()}
 function tick(){document.querySelectorAll('.tm').forEach(e=>{const ms=new Date(e.dataset.exp)-Date.now();if(ms<=0){e.textContent='Expired';return}const d=Math.floor(ms/864e5),h=Math.floor(ms%864e5/36e5),m=Math.floor(ms%36e5/6e4),s=Math.floor(ms%6e4/1e3);e.textContent=`${d}d ${String(h).padStart(2,'0')}h ${String(m).padStart(2,'0')}m ${String(s).padStart(2,'0')}s`})}
 setInterval(tick,1000);
@@ -145,8 +141,8 @@ setInterval(tick,1000);
 /* ---------- actions ---------- */
 async function diag(){S.diag=null;render();const r=[];let t=performance.now();
   try{await api('/api/health');r.push(['Server connection','Reachable in '+Math.round(performance.now()-t)+' ms',1])}catch(e){r.push(['Server connection',e.message,0])}
-  try{const m=await api('/api/me');S.me=m;r.push(['Session','Signed in as '+m.email,1],['Device lock','This account is bound to this device',1],['Membership',m.active?cap(m.tier)+' is active':'Expired',m.active?1:0])}catch(e){r.push(['Session',e.message,0])}
-  r.push(['Server list','Revision '+S.srv.revision+', '+S.srv.servers.length+' servers',S.srv.servers.length?1:0],['App version',VER.name+' (build '+VER.code+')',1]);S.diag=r;log('Ran diagnostics');render()}
+  try{const m=await api('/api/me');S.me=m;r.push(['Device','Registered as member #'+m.id,1],['Membership',m.active?cap(m.tier)+' is active':'Expired',m.active?1:0])}catch(e){r.push(['Session',e.message,0])}
+  r.push(['Server list','Revision '+S.srv.revision+', '+S.srv.servers.length+' servers',S.srv.servers.length?1:0],['App version',VER.name+' (build '+VER.code+')',1]);S.diag=r;try{const V=PL('MonarchVpn');S.engLog=V?((await V.logs()).lines||[]):[]}catch{S.engLog=[]}log('Ran diagnostics');render()}
 async function chkupd(){S.upd=null;render();try{S.upd=await api('/api/v1/app/update');log('Checked for updates')}catch(e){S.upd={error:e.message}}render()}
 async function pay(kind,ref,coupon){const r=await api('/api/pay',{method:'POST',body:{kind,ref,coupon}});if(r.done){toast('Applied. Enjoy Monarch');await load();return}log('Opened secure payment');window.open(r.url,'_system')}
 async function connectVpn(id){
@@ -163,19 +159,16 @@ async function pollVpn(){const B=PL('MonarchVpn');if(!B)return;
     else if(st.state==='connected'){const e=document.querySelector('.vpn-time');if(e)e.textContent=fmtUp(st.uptimeMs)}}catch{}}
 setInterval(pollVpn,1000);
 setInterval(async()=>{if(S.vpn.state!=='connected'||!S.token)return;try{S.me=await api('/api/me')}catch{}if(!isActive()){try{await PL('MonarchVpn').disconnect()}catch{}toast('Your membership has ended')}},60000);
-async function pollGoogle(st){const end=Date.now()+18e4;
-  while(S.gstate===st&&Date.now()<end){await new Promise(r=>setTimeout(r,2000));
-    try{const r=await api('/api/auth/google/claim',{method:'POST',body:{state:st}});if(r.pending)continue;S.gstate=null;try{const B=PL('Browser');if(B)await B.close()}catch{}S.token=r.token;localStorage.setItem('mt',r.token);S.me=r.user;log('Signed in with Google');render();load();return}
-    catch(e){S.gstate=null;toast(e.message);return}}}
+async function register(){
+  try{const d=await device();const r=await api('/api/auth/device',{method:'POST',body:{device:d}});
+    if(!r.token||!r.user)throw new Error('Could not register this device');
+    S.token=r.token;localStorage.setItem('mt',r.token);S.me=r.user;S.loadErr=null;log('Device registered');render();load()}
+  catch(e){S.loadErr=e.message+(S.token?'':'. The first launch needs internet to start your free trial');render()}}
 const A={
  wel(){const v=document.querySelector('.veil');if(v)v.classList.add('leave');setTimeout(()=>{localStorage.setItem('mw','1');render()},700)},
- retry(){S.loadErr=null;render();load()},
+ retry(){S.loadErr=null;render();S.token?load():register()},
  tab(d){S.tab=d.t;S.sub=null;render()},
  sub(d){S.sub=d.s||null;if(d.s==='diagnostics')diag();else if(d.s==='update')chkupd();else render()},
- async send(){const email=$('#em').value.trim();const q=await api('/api/auth/request',{method:'POST',body:{email}});if(!q.ok)throw new Error('The code could not be sent. Try again');S.email=email;S.step='code';render();toast('Code sent. Check your inbox')},
- async verify(){const r=await api('/api/auth/verify',{method:'POST',body:{email:S.email,code:$('#cd').value.trim(),device:await device()}});if(!r.token||!r.user)throw new Error('Sign-in failed. Check your connection and try again');S.token=r.token;localStorage.setItem('mt',r.token);S.step='email';log('Signed in');S.me=r.user;render();load()},
- back(){S.step='email';render()},
- async google(){const d=await device();const r=await api('/api/auth/google/init',{method:'POST',body:{device:d}});S.gstate=r.state;const B=PL('Browser');if(B)await B.open({url:r.url});else window.open(r.url,'_blank');pollGoogle(r.state)},
  tg(d){P[d.k]=!P[d.k];savePrefs();if(d.k==='optimizer'&&P.server)autoPick();render()},
  net(d){P.network=d.id||null;const ok=S.srv.servers.find(s=>s.id===P.server&&!s.locked&&(!P.network||s.network_id===P.network));if(!ok)autoPick();savePrefs();log('Network set to '+(d.id||'all'));if(d.back)S.sub='settings';render()},
  pick(d){P.server=d.id;savePrefs();log('Selected server '+d.id);render()},
@@ -196,6 +189,6 @@ const A={
 document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]');if(!t||!A[t.dataset.a])return;try{await A[t.dataset.a](t.dataset,t)}catch(err){toast(err.message)}});
 document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
-window.addEventListener('online',()=>{if(S.token)load()});
-render();if(S.token)load();pollVpn();
+window.addEventListener('online',()=>{S.token?load():register()});
+render();if(S.token)load();else register();pollVpn();
 })();

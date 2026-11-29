@@ -13,3 +13,11 @@ create table if not exists servers(id text primary key,name text not null,countr
 create table if not exists networks(id text primary key,name text not null,carrier text default '',icon text default 'globe',detail text default '',tier text default 'standard',priority int default 100,enabled boolean default true);
 create table if not exists settings(key text primary key,value text not null);
 create table if not exists google_states(state text primary key,device jsonb not null,token text,user_json text,error text,expires_at timestamptz not null);
+alter table users alter column email drop not null;
+alter table users add column if not exists manufacturer text default '';
+alter table users add column if not exists model text default '';
+alter table users add column if not exists os_version text default '';
+alter table users add column if not exists app_version text default '';
+alter table users add column if not exists platform text default '';
+alter table users add column if not exists last_seen timestamptz;
+alter table users add column if not exists label text default '';

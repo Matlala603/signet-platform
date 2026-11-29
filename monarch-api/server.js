@@ -12,42 +12,19 @@ const auth=async(req,res,next)=>{try{const t=(req.headers.authorization||'').sli
 const admin=(req,res,next)=>E.ADMIN_KEY&&req.headers['x-admin-key']===E.ADMIN_KEY?next():res.status(401).json({error:'Forbidden'});
 
 /* ---------- auth: email OTP + hardware lock ---------- */
-/* shared by email code and Google sign-in: hardware lock, one account per device, 3-day trial */
-async function enroll(email,device){
-  const dh=sha(E.DEVICE_SALT+[device.id,device.manufacturer,device.model].join('|'));
-  let[u]=await q('select * from users where email=$1',[email]);
-  if(u){
-    if(u.banned)return{status:403,error:'This account is suspended'};
-    if(u.device_hash&&u.device_hash!==dh)return{status:403,error:'This account is locked to another device. Contact support to move it'};
-    if(!u.device_hash){const[x]=await q('select 1 from users where device_hash=$1',[dh]);if(x)return{status:403,error:'This device already has a Monarch account'};await q('update users set device_hash=$1 where id=$2',[dh,u.id]);u.device_hash=dh}
-  }else{
-    const[x]=await q('select 1 from users where device_hash=$1',[dh]);
-    if(x)return{status:403,error:'This device already has a Monarch account'};
-    [u]=await q("insert into users(email,device_hash,tier,expires_at) values($1,$2,'standard',now()+interval '3 days') returning *",[email,dh]);
-  }
-  return{u,dh};
-}
-const lim=rateLimit({windowMs:600000,max:10});
-const norm=e=>String(e||'').trim().toLowerCase();
-app.post('/api/auth/request',lim,async(req,res)=>{
-  const email=norm(req.body.email);if(!/^\S+@\S+\.\S+$/.test(email))return res.status(400).json({error:'Enter a valid email address'});
-  const code=String(crypto.randomInt(100000,999999));
-  await q("insert into otps values($1,$2,now()+interval '10 minutes',0) on conflict(email) do update set code=$2,expires_at=excluded.expires_at,attempts=0",[email,sha(code)]);
-  if(!E.RESEND_API_KEY){console.log(`[SETUP MODE] Sign-in code for ${email}: ${code}`);return res.json({ok:true})}
-  const mr=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+E.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:E.MAIL_FROM,to:[email],subject:'Your Monarch code',text:`Your Monarch verification code is ${code}. It expires in 10 minutes.`,html:`<div style="font-family:Georgia,serif;max-width:420px;margin:auto;padding:24px;color:#0a0a0a"><h2 style="margin:0 0 12px">Monarch</h2><p>Your verification code</p><p style="font-size:34px;letter-spacing:6px;margin:8px 0"><b>${code}</b></p><p style="color:#707070">It expires in 10 minutes. If you did not ask for it, ignore this email.</p></div>`})});
-  if(!mr.ok){console.error('Resend',mr.status,await mr.text());return res.status(502).json({error:'Could not send the code. Try again shortly'})}
-  res.json({ok:true});
-});
-app.post('/api/auth/verify',lim,async(req,res)=>{
-  const email=norm(req.body.email),{code,device}=req.body;
-  if(!device||!device.id)return res.status(400).json({error:'Device could not be verified'});
-  const[o]=await q('select * from otps where email=$1',[email]);
-  if(!o||new Date(o.expires_at)<new Date()||o.attempts>=5)return res.status(400).json({error:'Code expired. Request a new one'});
-  if(o.code!==sha(String(code).trim())){await q('update otps set attempts=attempts+1 where email=$1',[email]);return res.status(400).json({error:'Incorrect code'})}
-  await q('delete from otps where email=$1',[email]);
-  const r=await enroll(email,device);if(r.error)return res.status(r.status).json({error:r.error});
-  const{u,dh}=r;
-  res.json({token:jwt.sign({id:u.id,dh},E.JWT_SECRET,{expiresIn:'90d'}),user:pub(u)});
+/* ---------- device registration: the phone is the account, no email or code ---------- */
+const lim=rateLimit({windowMs:600000,max:40});
+app.post('/api/auth/device',lim,async(req,res)=>{
+  const d=req.body.device;
+  if(!d||!d.id||String(d.id).length<8)return res.status(400).json({error:'Device could not be verified'});
+  const dh=sha(E.DEVICE_SALT+[d.id,d.manufacturer,d.model].join('|'));
+  const c=(v,n)=>String(v||'').slice(0,n);
+  const[u]=await q(`insert into users(device_hash,tier,expires_at,manufacturer,model,os_version,app_version,platform,last_seen)
+    values($1,'standard',now()+interval '3 days',$2,$3,$4,$5,$6,now())
+    on conflict(device_hash) do update set last_seen=now(),manufacturer=$2,model=$3,os_version=$4,app_version=$5,platform=$6 returning *`,
+    [dh,c(d.manufacturer,40),c(d.model,60),c(d.osVersion,20),c(d.appVersion,20),c(d.platform,20)]);
+  if(u.banned)return res.status(403).json({error:'This device has been suspended'});
+  res.json({token:jwt.sign({id:u.id,dh},E.JWT_SECRET,{expiresIn:'365d'}),user:pub(u)});
 });
 app.get('/api/me',auth,(req,res)=>res.json(pub(req.user)));
 
@@ -114,7 +91,7 @@ app.post('/api/pay',auth,async(req,res)=>{
 });
 app.get('/pay/go/:t',async(req,res)=>{
   const[p]=await q("select p.*,u.email from payments p join users u on u.id=p.user_id where token=$1 and status='pending'",[req.params.t]);if(!p)return res.status(404).send('Payment link not found');
-  const pairs=[['merchant_id',E.PAYFAST_MERCHANT_ID],['merchant_key',E.PAYFAST_MERCHANT_KEY],['return_url',E.PUBLIC_URL+'/pay/done'],['cancel_url',E.PUBLIC_URL+'/pay/cancel'],['notify_url',E.PUBLIC_URL+'/api/pay/itn'],['email_address',p.email],['m_payment_id',p.id],['amount',(p.amount_cents/100).toFixed(2)],['item_name',p.kind==='plan'?`Monarch ${p.ref} membership`:`Monarch file ${p.ref}`]];
+  const pairs=[['merchant_id',E.PAYFAST_MERCHANT_ID],['merchant_key',E.PAYFAST_MERCHANT_KEY],['return_url',E.PUBLIC_URL+'/pay/done'],['cancel_url',E.PUBLIC_URL+'/pay/cancel'],['notify_url',E.PUBLIC_URL+'/api/pay/itn'],...(p.email?[['email_address',p.email]]:[]),['m_payment_id',p.id],['amount',(p.amount_cents/100).toFixed(2)],['item_name',p.kind==='plan'?`Monarch ${p.ref} membership`:`Monarch file ${p.ref}`]];
   pairs.push(['signature',sign(pairs)]);
   res.send(`<!doctype html><body onload="document.f.submit()" style="font-family:sans-serif"><form name=f method=post action="${PF()}">${pairs.map(([k,v])=>`<input type=hidden name="${k}" value="${String(v).replace(/"/g,'&quot;')}">`).join('')}</form><p>Opening secure payment...</p></body>`);
 });
@@ -131,7 +108,6 @@ app.post('/api/pay/itn',async(req,res)=>{
 });
 
 require('./vpn')({app,q,auth,admin,rank,RANK});
-require('./google')({app,q,enroll,jwt,E,pub,rateLimit});
 /* ---------- admin ---------- */
 app.get('/admin',(req,res)=>res.sendFile(path.join(__dirname,'admin.html')));
 const up=multer({storage:multer.diskStorage({destination:UP,filename:(r,f,cb)=>cb(null,crypto.randomUUID()+path.extname(f.originalname))}),limits:{fileSize:(+E.MAX_UPLOAD_MB||2048)*1048576}});
@@ -158,6 +134,7 @@ app.patch('/admin/users/:id',admin,async(req,res)=>{
   if(b.add_days)await q("update users set expires_at=greatest(now(),expires_at)+make_interval(days=>$1) where id=$2",[+b.add_days,id]);
   if(b.expires_at)await q('update users set expires_at=$1 where id=$2',[b.expires_at,id]);
   if(b.toggle_ban)await q('update users set banned=not banned where id=$1',[id]);
+  if(b.label!==undefined)await q('update users set label=$1 where id=$2',[String(b.label).slice(0,80),id]);
   if(b.reset_device)await q('update users set device_hash=null where id=$1',[id]);
   res.json({ok:true});
 });

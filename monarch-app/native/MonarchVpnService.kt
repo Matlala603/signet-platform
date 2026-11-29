@@ -40,6 +40,18 @@ class MonarchVpnService : VpnService() {
         private const val DNS_BIND = "127.0.0.1"
         private const val DNS_PORT = 15053
         private val FALLBACK_DNS = listOf("1.1.1.1", "8.8.8.8")
+        private val ring = ArrayList<String>()
+
+        /** Keeps the last 200 engine events so Diagnostics can show what the core is doing. */
+        fun logLine(msg: String) {
+            val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            synchronized(ring) {
+                ring.add("$stamp $msg")
+                if (ring.size > 200) ring.removeAt(0)
+            }
+            Log.d(TAG, msg)
+        }
+        fun logs(): List<String> = synchronized(ring) { ArrayList(ring) }
 
         @Volatile var state: String = "idle"
         @Volatile var message: String = ""
@@ -80,6 +92,7 @@ class MonarchVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CONNECT -> {
+                logLine("connect requested: $label")
                 goForeground("Connecting")
                 val cfg = pendingConfig
                 if (cfg.isNullOrBlank()) {
@@ -124,6 +137,8 @@ class MonarchVpnService : VpnService() {
             val resolvers = underlyingDns().ifEmpty { FALLBACK_DNS }
             startCore(configJson)
             waitForPort(SOCKS_HOST, SOCKS_PORT, 8_000L)
+            setState("starting", "Testing the server")
+            verifyUpstream()
             setState("starting", "Preparing DNS")
             startPdnsd(resolvers)
             setState("starting", "Opening tunnel")
@@ -135,7 +150,7 @@ class MonarchVpnService : VpnService() {
             setState("connected", "")
             notify("Connected to $label")
         } catch (t: Throwable) {
-            Log.w(TAG, "Connect failed", t)
+            logLine("error: ${t.javaClass.simpleName}: ${t.message}")
             if (!stopping.get()) {
                 teardown()
                 setState("error", t.message?.take(140) ?: "Connection failed")
@@ -147,7 +162,7 @@ class MonarchVpnService : VpnService() {
 
     private fun startCore(config: String) {
         val dir = File(filesDir, "xray").apply { mkdirs() }
-        val bridge = FriendLibv2rayBridge.createOrNull(this) { line -> Log.d(TAG, "Xray: $line") }
+        val bridge = FriendLibv2rayBridge.createOrNull(this) { line -> logLine("xray: $line") }
             ?: throw IllegalStateException("The secure core is missing from this build")
         try {
             bridge.start(config, dir.absolutePath, 0)
@@ -174,6 +189,50 @@ class MonarchVpnService : VpnService() {
         throw IllegalStateException("The secure core did not start. Check the server config", last)
     }
 
+    /** Sends a tiny real request through the secure core. If the server does not answer, we stop instead of showing a fake Connected. */
+    private fun verifyUpstream() {
+        val host = "connectivitycheck.gstatic.com"
+        try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(SOCKS_HOST, SOCKS_PORT), 3_000)
+                s.soTimeout = 15_000
+                val out = s.getOutputStream()
+                val inp = s.getInputStream()
+                out.write(byteArrayOf(5, 1, 0)); out.flush()
+                val a = ByteArray(2); readFully(inp, a)
+                if (a[0].toInt() != 5 || a[1].toInt() != 0) throw IllegalStateException("The secure core did not answer correctly")
+                val hb = host.toByteArray(Charsets.US_ASCII)
+                val req = ByteArray(7 + hb.size)
+                req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = hb.size.toByte()
+                System.arraycopy(hb, 0, req, 5, hb.size)
+                req[5 + hb.size] = 0; req[6 + hb.size] = 80
+                out.write(req); out.flush()
+                val h = ByteArray(4); readFully(inp, h)
+                if (h[1].toInt() != 0) throw IllegalStateException("The server refused the connection (code ${h[1]})")
+                val rest = when (h[3].toInt()) { 1 -> 6; 4 -> 18; 3 -> inp.read() + 2; else -> 6 }
+                readFully(inp, ByteArray(rest))
+                out.write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray()); out.flush()
+                val buf = ByteArray(12)
+                val n = inp.read(buf)
+                if (n < 5 || !String(buf, 0, n).startsWith("HTTP/")) throw IllegalStateException("The server did not pass traffic")
+                logLine("server test passed")
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IllegalStateException("The server did not answer. Check its config or try another server")
+        } catch (e: java.io.IOException) {
+            throw IllegalStateException("The server closed the connection. Check its config or try another server")
+        }
+    }
+
+    private fun readFully(i: java.io.InputStream, b: ByteArray) {
+        var off = 0
+        while (off < b.size) {
+            val n = i.read(b, off, b.size - off)
+            if (n < 0) throw java.io.IOException("closed")
+            off += n
+        }
+    }
+
     private fun startPdnsd(resolvers: List<String>) {
         val dir = File(filesDir, "xray").apply { mkdirs() }
         val cache = File(dir, "pdnsd_cache").apply { mkdirs() }
@@ -189,7 +248,7 @@ class MonarchVpnService : VpnService() {
         val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "pdnsd")
         val proc = ProcessBuilder(bin.absolutePath, "--nodaemon", "--config-file", conf.absolutePath)
             .directory(dir).redirectErrorStream(true).start()
-        pdnsd = ProcHandle(proc, "pdnsd").also { it.startLogPump { l -> Log.d(TAG, l) } }
+        pdnsd = ProcHandle(proc, "pdnsd").also { it.startLogPump { l -> logLine("dns: $l") } }
     }
 
     private fun buildTun(): ParcelFileDescriptor? {
@@ -222,7 +281,7 @@ class MonarchVpnService : VpnService() {
             "--dnsgw", "$DNS_BIND:$localDnsPort", "--enable-udprelay",
         )
         val proc = ProcessBuilder(args).directory(dir).redirectErrorStream(true).start()
-        vtun = ProcHandle(proc, "vtun2socks").also { it.startLogPump { l -> Log.d(TAG, l) } }
+        vtun = ProcHandle(proc, "vtun2socks").also { it.startLogPump { l -> logLine("tun: $l") } }
         waitForFile(sock, 4_000L)
         sendFd(sock, pfd.fileDescriptor)
         Thread({
@@ -300,7 +359,7 @@ class MonarchVpnService : VpnService() {
         connectedAt = 0L
     }
 
-    private fun setState(s: String, m: String) { state = s; message = m }
+    private fun setState(s: String, m: String) { state = s; message = m; logLine("state: $s ${m}".trim()) }
 
     private fun goForeground(text: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

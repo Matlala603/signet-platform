@@ -3,6 +3,7 @@ package com.kanairy.monarch.vpn
 import android.app.Activity
 import android.net.VpnService
 import androidx.activity.result.ActivityResult
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -55,6 +56,15 @@ class MonarchVpnPlugin : Plugin() {
         o.put("message", MonarchVpnService.message)
         o.put("uptimeMs", MonarchVpnService.uptimeMs())
         o.put("label", MonarchVpnService.label)
+        call.resolve(o)
+    }
+
+    @PluginMethod
+    fun logs(call: PluginCall) {
+        val arr = JSArray()
+        MonarchVpnService.logs().forEach { arr.put(it) }
+        val o = JSObject()
+        o.put("lines", arr)
         call.resolve(o)
     }
 }

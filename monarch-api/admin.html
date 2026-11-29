@@ -69,7 +69,7 @@ announcements:`<form class="card" data-f="announcements">${F('title','Title','re
 const B=(a,i,l,cls='')=>`<button class="btn sm ${cls}" data-a="${a}">${ic(i,15)} ${l}</button>`;
 const VIEW={
 files:{t:r=>r.title,s:r=>r.description,g:r=>[[cap(r.tier)],[r.price_cents>0?money(r.price_cents):'Members only','dim'],[sz(r.size),'dim']],a:[['edit','edit','Edit'],['del','trash','Delete','danger']]},
-users:{t:r=>r.email,s:r=>'Expires '+dt(r.expires_at),g:r=>[[cap(r.tier)],r.banned?['Banned','bad']:['Active','dim']],a:[['days','clock','Add days'],['tier','star','Tier'],['ban','ban','Ban or unban'],['dev','unlock','Reset device']]},
+users:{t:r=>r.label||[r.manufacturer,r.model].filter(Boolean).join(' ')||r.email||'Device '+r.id,s:r=>[(r.label?[r.manufacturer,r.model].filter(Boolean).join(' '):''),(r.os_version?'Android '+r.os_version:''),'Last seen '+(dt(r.last_seen)||'never'),'Joined '+dt(r.created_at)].filter(Boolean).join('\n'),g:r=>[[cap(r.tier)],[new Date(r.expires_at)>new Date()?'Expires '+new Date(r.expires_at).toLocaleDateString():'Expired',new Date(r.expires_at)>new Date()?'dim':'bad'],r.banned?['Banned','bad']:['Active','dim'],...(r.app_version?[['App '+r.app_version,'dim']]:[])],a:[['days','clock','Add days'],['tier','star','Tier'],['label','edit','Note'],['ban','ban','Ban or unban']]},
 servers:{t:r=>r.name,s:r=>[r.city,r.country].filter(Boolean).join(', ')+' - '+r.protocol,g:r=>[[cap(r.tier)],[r.enabled?'Enabled':'Disabled',r.enabled?'dim':'bad'],['Priority '+r.priority,'dim'],...(r.network_id?[[r.network_id,'dim']]:[])],a:[['sedit','edit','Edit'],['stog','power','Enable or disable'],['del','trash','Delete','danger']]},
 networks:{t:r=>r.name,s:r=>r.detail||r.carrier,g:r=>[[cap(r.tier)],[r.enabled?'Enabled':'Disabled',r.enabled?'dim':'bad']],a:[['sedit','edit','Edit'],['del','trash','Delete','danger']]},
 plans:{t:r=>cap(r.tier),s:r=>String(r.perks||'').split('|').join('\n'),g:r=>[[money(r.price_cents)],[r.days+' days','dim']],a:[['plan','edit','Edit']]},
@@ -102,7 +102,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]')
  else if(a==='days'){const v=await ask('Add days',[{n:'d',l:'Days to add',type:'number'}]);if(!v||!v.d)return;await api('PATCH','/users/'+id,{add_days:v.d});toast('Days added')}
  else if(a==='tier'){const v=await ask('Set membership',[{n:'tier',l:'Membership',o:TIERS,v:r.tier}]);if(!v)return;await api('PATCH','/users/'+id,{tier:v.tier});toast('Saved')}
  else if(a==='ban'){if(!await ask(r.banned?'Unban this member?':'Ban this member?',[],'Confirm'))return;await api('PATCH','/users/'+id,{toggle_ban:true});toast('Updated')}
- else if(a==='dev'){if(!await ask('Unlock this account so it can sign in on a new device?',[],'Unlock'))return;await api('PATCH','/users/'+id,{reset_device:true});toast('Device unlocked')}
+ else if(a==='label'){const v=await ask('Note for this device',[{n:'label',l:'Name or note',v:r.label||''}]);if(!v)return;await api('PATCH','/users/'+id,v);toast('Saved')}
  else if(a==='plan'){const v=await ask('Edit plan',[{n:'price',l:'Price in Rand',type:'number',v:r.price_cents/100},{n:'days',l:'Days of access',type:'number',v:r.days},{n:'perks',l:'Perks separated by |',area:1,v:r.perks}]);if(!v)return;await api('PUT','/plans/'+id,v);toast('Saved')}
  else if(a==='reply'){const v=await ask('Reply to member',[{n:'reply',l:'Reply',area:1,v:r.reply||''}],'Send');if(!v||!v.reply)return;await api('POST','/tickets/'+id+'/reply',v);toast('Reply sent')}
 }catch(err){toast(err.message)}render()});

@@ -29,9 +29,6 @@ jobs:
       - run: npx cap add android
       - name: Add VPN engine to the Android project
         run: python3 native/setup_android.py
-      - name: Allow return from Google sign-in
-        run: |
-          sed -i 's#</activity>#<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="monarch"/></intent-filter></activity>#' android/app/src/main/AndroidManifest.xml
       - run: npx capacitor-assets generate --android
       - run: npx cap sync android
       - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
