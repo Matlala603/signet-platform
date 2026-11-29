@@ -86,7 +86,11 @@ function vpnHero(sv){const v=S.vpn,st=v.state,on=st==='connected',busy=st==='sta
   const word=on?'Disconnect':busy?'Connecting':'Connect';
   const line=on?'Connected':busy?(v.message||'Connecting'):st==='error'?(v.message||'Connection failed'):'Not connected';
   return `<div class="vpn"><button class="pwr ${on?'on':''} ${busy?'busy':''}" data-a="vpn" aria-label="${word}"><span class="pw">${word}</span><span class="ps">Tap</span></button><p class="vpn-line ${st==='error'?'bad':''}">${esc(line)}</p><p class="mut sm vpn-time">${on?fmtUp(v.uptimeMs):'&nbsp;'}</p><p class="mut sm">${sv?esc(sv.name):'No server selected'}</p><button class="link" data-a="tab" data-t="servers">${sv?'Change server':'Choose a server'}</button></div>`}
-const memCard=()=>`<div class="card mem"><div class="row"><span class="tag">${esc(S.me.tier)}</span><span class="mut sm">${isActive()?'Active':'Expired'}</span></div><div class="timer tm" data-exp="${esc(S.me.expires_at)}"></div><div class="mut sm">Time left on your membership</div></div>`;
+const memCard=(btn=true)=>`<div class="card mem"><div class="row"><span class="tag">${esc(S.me.tier)}</span><span class="mut sm">${isActive()?'Active':'Expired'}</span></div><div class="timer tm" data-exp="${esc(S.me.expires_at)}"></div><div class="mut sm">Time left on your membership</div>${btn?`<button class="btn primary sm" style="width:auto;margin-top:6px" data-a="sub" data-s="plans">${isActive()?'Upgrade or renew':'Choose a plan'}</button>`:''}</div>`;
+function plansBlock(){
+  if(!S.plans.length)return `<div class="card"><p class="mut">Plans and prices load when you are online.</p><button class="btn" data-a="retry">Try again</button></div>`;
+  const cur=isActive()?S.me.tier:'';
+  return `<h2 class="sec">Membership plans</h2><input id="cp" placeholder="Coupon code (optional)" autocapitalize="characters">`+S.plans.map(p=>`<div class="card plan ${p.tier==='diamond'?'dia':''}"><div class="row"><h3>${cap(p.tier)} ${cur===p.tier?'<span class="tag">Current</span>':''}</h3><b>${money(p.price_cents)} <span class="mut sm">for ${p.days} days</span></b></div><ul>${String(p.perks).split('|').filter(Boolean).map(x=>`<li>${ic('check',14)} ${esc(x)}</li>`).join('')}</ul><button class="btn primary" data-a="plan" data-t="${p.tier}">${cur===p.tier?'Renew':'Upgrade'} with PayFast</button></div>`).join('')+`<p class="mut sm" style="text-align:center;padding:4px 10px">Secure payment by PayFast. Pay by card, Instant EFT or Capitec Pay. Your membership updates by itself after payment.</p>`}
 function fileCard(f){
   const R=['heart','flame','star'].map(k=>`<button class="react ${f.mine.includes(k)?'on':''}" data-a="react" data-id="${f.id}" data-k="${k}">${ic(k,16)}<span>${f.reacts[k]||0}</span></button>`).join('');
   const cta=f.can?`<button class="btn sm" data-a="dl" data-id="${f.id}">${ic('download',16)} Download</button>`:f.price_cents>0?`<button class="btn sm" data-a="buy" data-id="${f.id}">${ic('market',16)} Buy for ${money(f.price_cents)}</button>`:`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} ${cap(f.tier)} members only</button>`;
@@ -109,12 +113,12 @@ servers(){const nets=S.srv.networks,l=S.srv.servers.filter(s=>!P.network||s.netw
   <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button></div>
   ${l.length?l.map(srvCard).join(''):'<div class="empty">No servers are published for this network yet.</div>'}</div>`},
 account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${row('user','This device','Member #'+S.me.id+'. Your trial and membership are linked to this phone')}${nav('gear','Settings','Reconnect, updates, network and diagnostics','settings')}</div>
-  <h2 class="sec">Membership plans</h2>${S.plans.map(p=>`<div class="card plan ${p.tier==='diamond'?'dia':''}"><div class="row"><h3>${cap(p.tier)}</h3><b>${money(p.price_cents)} <span class="mut sm">for ${p.days} days</span></b></div><ul>${String(p.perks).split('|').filter(Boolean).map(x=>`<li>${ic('check',14)} ${esc(x)}</li>`).join('')}</ul><button class="btn" data-a="plan" data-t="${p.tier}">Choose ${p.tier}</button></div>`).join('')}
-  <input id="cp" placeholder="Coupon code" autocapitalize="characters">
+  ${plansBlock()}
   <h2 class="sec">Support</h2><div class="card"><input id="ts" placeholder="Subject"><textarea id="tm" rows="3" placeholder="How can we help?"></textarea><button class="btn" data-a="ticket">${ic('support',18)} Send message</button></div>
   ${S.tickets.map(t=>`<div class="card"><div class="row"><h3>${esc(t.subject)}</h3><span class="tag">${esc(t.status)}</span></div><p class="mut sm">${esc(t.message)}</p>${t.reply?`<p>${esc(t.reply)}</p>`:''}</div>`).join('')}
   </div>`}};
 const SUB={
+plans(){return `${subTop('Membership')}<div class="scr">${memCard(false)}${plansBlock()}</div>`},
 settings(){return `${subTop('Settings')}<div class="scr"><div class="card list">
   ${row('refresh','Auto reconnect','Keep your last server and re-pick the best one if it goes offline',tgl('reconnect'))}
   ${row('list','Profile updates','Refresh servers automatically when Monarch opens',tgl('updates'))}
@@ -187,7 +191,7 @@ const A={
  clrlog(){store.set('ml',[]);render()},
  out(){out()}};
 document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]');if(!t||!A[t.dataset.a])return;try{await A[t.dataset.a](t.dataset,t)}catch(err){toast(err.message)}});
-document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');if(P.updates)await loadServers(true);render()}catch{}});
+document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');S.plans=await api('/api/plans');saveCache();if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
 window.addEventListener('online',()=>{S.token?load():register()});
 render();if(S.token)load();else register();pollVpn();
