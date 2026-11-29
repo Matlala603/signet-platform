@@ -37,6 +37,10 @@ const P=Object.assign({reconnect:true,updates:true,alerts:true,optimizer:true,ne
 const savePrefs=()=>store.set('mp',P);
 const log=m=>store.set('ml',[{t:Date.now(),m},...store.get('ml',[])].slice(0,100));
 const tk=localStorage.getItem('mt');const S={vpn:{state:'idle',message:'',uptimeMs:0,label:''},loadErr:null,token:tk&&tk.length>30?tk:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
+const saveCache=()=>store.set('mc',{me:S.me,files:S.files,news:S.news,plans:S.plans,tickets:S.tickets,info:S.info,srv:S.srv});
+const isActive=()=>!!(S.me&&new Date(S.me.expires_at)>new Date());
+{const c=store.get('mc',null);if(S.token&&c&&c.me)Object.assign(S,{me:c.me,files:c.files||[],news:c.news||[],plans:c.plans||[],tickets:c.tickets||[],info:c.info||{},srv:c.srv||S.srv})}
+const OFFB='<div class="banner">You are offline. Your saved servers still work.</div>';
 let toastT;const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('show'),3200)};
 
 async function api(p,o={}){
@@ -56,10 +60,10 @@ async function device(){
 async function load(){
   try{const[me,files,news,plans,tickets,info]=await Promise.all([api('/api/me'),api('/api/files'),api('/api/announcements'),api('/api/plans'),api('/api/tickets'),api('/api/info')]);
     if(!me||!me.email||!Array.isArray(files)||!Array.isArray(plans))throw new Error('The server gave an unexpected reply');
-    Object.assign(S,{me,files,news:Array.isArray(news)?news:[],plans,tickets:Array.isArray(tickets)?tickets:[],info});S.loadErr=null;await loadServers(true);log('Synced account and library');alerts();render()}
-  catch(e){S.loadErr=e.message;toast(e.message);render()}}
+    Object.assign(S,{me,files,news:Array.isArray(news)?news:[],plans,tickets:Array.isArray(tickets)?tickets:[],info});S.loadErr=null;S.offline=false;await loadServers(true);saveCache();log('Synced account and library');alerts();render()}
+  catch(e){if(S.me){S.offline=true;render()}else{S.loadErr=e.message;toast(e.message);render()}}}
 async function loadServers(quiet){
-  try{const sv=await api('/api/v1/vpn/servers?all=1');if(!Array.isArray(sv.servers))throw new Error('Server list unavailable');S.srv={networks:[],note:'',revision:0,...sv};
+  try{const sv=await api('/api/v1/vpn/servers?all=1');if(!Array.isArray(sv.servers))throw new Error('Server list unavailable');S.srv={networks:[],note:'',revision:0,...sv};saveCache();
     const cur=S.srv.servers.find(s=>s.id===P.server&&!s.locked);
     if(!cur&&P.reconnect)autoPick();
     log('Server list revision '+S.srv.revision)}catch(e){if(!quiet)toast(e.message)}}
@@ -70,7 +74,7 @@ function alerts(){if(alerted||!P.alerts||!S.me)return;const ms=new Date(S.me.exp
   if(ms<=0){toast('Your membership has ended. Choose a plan in Account');alerted=true}
   else if(ms<864e5){toast('Your membership ends in under 24 hours');alerted=true}}
 function out(silent){try{const V=PL('MonarchVpn');if(V)V.disconnect()}catch{}
-  S.token='';S.me=null;localStorage.removeItem('mt');alerted=false;if(!silent)log('Signed out');render()}
+  localStorage.removeItem('mc');S.token='';S.me=null;S.offline=false;localStorage.removeItem('mt');alerted=false;if(!silent)log('Signed out');render()}
 
 /* ---------- views ---------- */
 const row=(icon,t,sub,right,attr='')=>`<div class="rw ${attr?'link':''}" ${attr}><span class="ri">${ic(icon,20)}</span><div class="rt"><b>${t}</b><span class="mut sm">${sub||''}</span></div>${right||''}</div>`;
@@ -85,7 +89,7 @@ function vpnHero(sv){const v=S.vpn,st=v.state,on=st==='connected',busy=st==='sta
   const word=on?'Disconnect':busy?'Connecting':'Connect';
   const line=on?'Connected':busy?(v.message||'Connecting'):st==='error'?(v.message||'Connection failed'):'Not connected';
   return `<div class="vpn"><button class="pwr ${on?'on':''} ${busy?'busy':''}" data-a="vpn" aria-label="${word}"><span class="pw">${word}</span><span class="ps">Tap</span></button><p class="vpn-line ${st==='error'?'bad':''}">${esc(line)}</p><p class="mut sm vpn-time">${on?fmtUp(v.uptimeMs):'&nbsp;'}</p><p class="mut sm">${sv?esc(sv.name):'No server selected'}</p><button class="link" data-a="tab" data-t="servers">${sv?'Change server':'Choose a server'}</button></div>`}
-const memCard=()=>`<div class="card mem"><div class="row"><span class="tag">${esc(S.me.tier)}</span><span class="mut sm">${S.me.active?'Active':'Expired'}</span></div><div class="timer tm" data-exp="${esc(S.me.expires_at)}"></div><div class="mut sm">Time left on your membership</div></div>`;
+const memCard=()=>`<div class="card mem"><div class="row"><span class="tag">${esc(S.me.tier)}</span><span class="mut sm">${isActive()?'Active':'Expired'}</span></div><div class="timer tm" data-exp="${esc(S.me.expires_at)}"></div><div class="mut sm">Time left on your membership</div></div>`;
 function fileCard(f){
   const R=['heart','flame','star'].map(k=>`<button class="react ${f.mine.includes(k)?'on':''}" data-a="react" data-id="${f.id}" data-k="${k}">${ic(k,16)}<span>${f.reacts[k]||0}</span></button>`).join('');
   const cta=f.can?`<button class="btn sm" data-a="dl" data-id="${f.id}">${ic('download',16)} Download</button>`:f.price_cents>0?`<button class="btn sm" data-a="buy" data-id="${f.id}">${ic('market',16)} Buy for ${money(f.price_cents)}</button>`:`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} ${cap(f.tier)} members only</button>`;
@@ -96,14 +100,14 @@ function srvCard(s){const sel=P.server===s.id,loc=[s.city,s.country].filter(Bool
 
 const TAB={
 home(){const sv=S.srv.servers.find(s=>s.id===P.server);
-  return `${top()}<div class="scr">${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}${memCard()}
+  return `${top()}<div class="scr">${S.offline?OFFB:''}${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}${memCard()}
   ${S.news.length?'<h2 class="sec">Announcements</h2>'+S.news.slice(0,3).map(n=>`<div class="card"><h3>${esc(n.title)}</h3><p class="mut">${esc(n.body)}</p></div>`).join(''):''}
   <h2 class="sec">Latest drops</h2>${files(S.files.slice(0,5))}</div>`},
 library(){const l=S.files.filter(f=>S.filter==='all'||f.tier===S.filter);
   return `${top()}<div class="scr"><div class="chips">${['all','standard','premium','diamond'].map(t=>`<button class="chip ${S.filter===t?'on':''}" data-a="filter" data-t="${t}">${t}</button>`).join('')}</div>${files(l)}</div>`},
 market(){return `${top()}<div class="scr"><h2 class="sec">Marketplace</h2><p class="mut" style="padding:0 4px">Buy single files without a membership.</p>${files(S.files.filter(f=>f.price_cents>0))}</div>`},
 servers(){const nets=S.srv.networks,l=S.srv.servers.filter(s=>!P.network||s.network_id===P.network);
-  return `${top()}<div class="scr">${S.srv.note?`<div class="banner">${esc(S.srv.note)}</div>`:''}
+  return `${top()}<div class="scr">${S.offline?OFFB:''}${S.srv.note?`<div class="banner">${esc(S.srv.note)}</div>`:''}
   ${nets.length?`<div class="chips"><button class="chip ${!P.network?'on':''}" data-a="net" data-id="">All networks</button>${nets.map(n=>`<button class="chip ${P.network===n.id?'on':''}" data-a="net" data-id="${esc(n.id)}">${esc(n.name)}</button>`).join('')}</div>`:''}
   <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button></div>
   ${l.length?l.map(srvCard).join(''):'<div class="empty">No servers are published for this network yet.</div>'}</div>`},
@@ -147,7 +151,7 @@ async function chkupd(){S.upd=null;render();try{S.upd=await api('/api/v1/app/upd
 async function pay(kind,ref,coupon){const r=await api('/api/pay',{method:'POST',body:{kind,ref,coupon}});if(r.done){toast('Applied. Enjoy Monarch');await load();return}log('Opened secure payment');window.open(r.url,'_system')}
 async function connectVpn(id){
   const B=PL('MonarchVpn');if(!B)throw new Error('Connecting works in the installed Monarch app');
-  if(!S.me.active)throw new Error('Your membership has ended. Choose a plan in Account');
+  if(!isActive())throw new Error('Your membership has ended. Choose a plan in Account');
   let s=S.srv.servers.find(x=>x.id===(id||P.server)&&!x.locked&&x.config_json);if(!s)s=autoPick();
   if(!s)throw new Error('No server is available for your plan');
   P.server=s.id;savePrefs();S.vpn={state:'starting',message:'Starting',uptimeMs:0,label:s.name};render();
@@ -158,7 +162,7 @@ async function pollVpn(){const B=PL('MonarchVpn');if(!B)return;
     if(ch&&S.me&&!S.sub&&(S.tab==='home'||S.tab==='servers'))render();
     else if(st.state==='connected'){const e=document.querySelector('.vpn-time');if(e)e.textContent=fmtUp(st.uptimeMs)}}catch{}}
 setInterval(pollVpn,1000);
-setInterval(async()=>{if(S.vpn.state!=='connected'||!S.token)return;try{S.me=await api('/api/me');if(!S.me.active){await PL('MonarchVpn').disconnect();toast('Your membership has ended')}}catch{}},60000);
+setInterval(async()=>{if(S.vpn.state!=='connected'||!S.token)return;try{S.me=await api('/api/me')}catch{}if(!isActive()){try{await PL('MonarchVpn').disconnect()}catch{}toast('Your membership has ended')}},60000);
 async function pollGoogle(st){const end=Date.now()+18e4;
   while(S.gstate===st&&Date.now()<end){await new Promise(r=>setTimeout(r,2000));
     try{const r=await api('/api/auth/google/claim',{method:'POST',body:{state:st}});if(r.pending)continue;S.gstate=null;try{const B=PL('Browser');if(B)await B.close()}catch{}S.token=r.token;localStorage.setItem('mt',r.token);S.me=r.user;log('Signed in with Google');render();load();return}
@@ -192,5 +196,6 @@ const A={
 document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]');if(!t||!A[t.dataset.a])return;try{await A[t.dataset.a](t.dataset,t)}catch(err){toast(err.message)}});
 document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
+window.addEventListener('online',()=>{if(S.token)load()});
 render();if(S.token)load();pollVpn();
 })();

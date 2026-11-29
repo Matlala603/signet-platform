@@ -5,7 +5,7 @@ root = pathlib.Path('android'); app = root / 'app'; main = app / 'src' / 'main'
 pkg = main / 'java' / 'com' / 'kanairy' / 'monarch'
 eng = pathlib.Path('engine') / 'src' / 'main'
 if not eng.is_dir():
-    sys.exit('Engine files missing. Attach monarch-engine.zip to a release tagged "engine".')
+    sys.exit('Engine files missing from monarch-app/engine.')
 
 (pkg / 'vpn').mkdir(parents=True, exist_ok=True)
 for f in pathlib.Path('native').glob('*.kt'):
