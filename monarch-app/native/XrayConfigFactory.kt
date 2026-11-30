@@ -27,8 +27,9 @@ object XrayConfigFactory {
             value.startsWith("vless://", ignoreCase = true) -> fromVless(value, requestedLabel)
             value.startsWith("vmess://", ignoreCase = true) -> fromVmess(value, requestedLabel)
             value.startsWith("trojan://", ignoreCase = true) -> fromTrojan(value, requestedLabel)
+            value.startsWith("ss://", ignoreCase = true) -> fromShadowsocks(value, requestedLabel)
             else -> throw IllegalArgumentException(
-                "Monarch accepts full Xray JSON or normal vless://, vmess:// and trojan:// links."
+                "Monarch accepts full Xray JSON or normal vless://, vmess://, trojan:// and ss:// links."
             )
         }
     }
@@ -153,6 +154,68 @@ object XrayConfigFactory {
             ))
 
         return buildResult(label, outbound)
+    }
+
+    private fun fromShadowsocks(link: String, requestedLabel: String): Parsed {
+        // ss://base64(method:password)@host:port#label  (SIP002, most common)
+        // ss://base64(method:password@host:port)#label  (legacy, fully encoded)
+        val withoutScheme = link.substringAfter("ss://")
+        val labelFromLink = Uri.parse(link).fragment?.let(Uri::decode).orEmpty().trim()
+        val label = requestedLabel.trim().ifBlank { labelFromLink.ifBlank { "Local Shadowsocks Test" } }
+        val body = withoutScheme.substringBefore('#')
+
+        var method: String
+        var password: String
+        var host: String
+        var port: Int
+
+        if (body.contains('@')) {
+            val userInfoRaw = body.substringBefore('@')
+            val hostPort = body.substringAfter('@')
+            val userInfo = runCatching { String(Base64.decode(pad(userInfoRaw), Base64.NO_WRAP or Base64.URL_SAFE)) }
+                .getOrElse { runCatching { String(Base64.decode(pad(userInfoRaw), Base64.NO_WRAP)) }.getOrDefault("") }
+            require(userInfo.contains(':')) { "This Shadowsocks link is not valid." }
+            method = userInfo.substringBefore(':')
+            password = userInfo.substringAfter(':')
+            host = hostPort.substringBeforeLast(':').trim()
+            port = hostPort.substringAfterLast(':').toIntOrNull() ?: 0
+        } else {
+            val decoded = runCatching { String(Base64.decode(pad(body), Base64.NO_WRAP or Base64.URL_SAFE)) }
+                .getOrElse { runCatching { String(Base64.decode(pad(body), Base64.NO_WRAP)) }.getOrDefault("") }
+            require(decoded.contains('@') && decoded.contains(':')) { "This Shadowsocks link is not valid." }
+            val cred = decoded.substringBefore('@')
+            val hp = decoded.substringAfter('@')
+            method = cred.substringBefore(':')
+            password = cred.substringAfter(':')
+            host = hp.substringBeforeLast(':').trim()
+            port = hp.substringAfterLast(':').toIntOrNull() ?: 0
+        }
+
+        require(host.isNotBlank()) { "Shadowsocks link has no server host." }
+        require(port in 1..65535) { "Shadowsocks link has no valid port." }
+        require(password.isNotBlank()) { "Shadowsocks link has no password." }
+
+        val outbound = JSONObject()
+            .put("tag", "proxy")
+            .put("protocol", "shadowsocks")
+            .put("settings", JSONObject().put("servers", JSONArray().put(
+                JSONObject()
+                    .put("address", host)
+                    .put("port", port)
+                    .put("method", method)
+                    .put("password", password)
+                    .put("level", 8)
+            )))
+            .put("streamSettings", JSONObject().put("network", "tcp").put("security", "none"))
+
+        return buildResult(label, outbound)
+    }
+
+    /** Base64 variants in share links often drop their padding; this restores it. */
+    private fun pad(s: String): String {
+        val clean = s.trim()
+        val rem = clean.length % 4
+        return if (rem == 0) clean else clean + "=".repeat(4 - rem)
     }
 
     private fun fromTrojan(link: String, requestedLabel: String): Parsed {

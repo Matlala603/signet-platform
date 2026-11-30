@@ -9,7 +9,13 @@ const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 const rank=u=>new Date(u.expires_at)>new Date()?RANK[u.tier]||0:0;
 const pub=u=>({id:u.id,email:u.email,tier:u.tier,expires_at:u.expires_at,active:rank(u)>0});
 const auth=async(req,res,next)=>{try{const t=(req.headers.authorization||'').slice(7);const{id,dh}=jwt.verify(t,E.JWT_SECRET);const[u]=await q('select * from users where id=$1',[id]);if(!u||u.banned||u.device_hash!==dh)return res.status(401).json({error:'Session ended. Sign in again'});req.user=u;next()}catch{res.status(401).json({error:'Sign in required'})}};
-const admin=(req,res,next)=>E.ADMIN_KEY&&req.headers['x-admin-key']===E.ADMIN_KEY?next():res.status(401).json({error:'Forbidden'});
+const adminLim=rateLimit({windowMs:600000,max:30,standardHeaders:false,legacyHeaders:false});
+const safeEq=(a,b)=>{const A=Buffer.from(String(a)),B=Buffer.from(String(b));return A.length===B.length&&crypto.timingSafeEqual(A,B)};
+const admin=(req,res,next)=>{adminLim(req,res,()=>{
+  const key=req.headers['x-admin-key']||'';
+  if(E.ADMIN_KEY&&key&&safeEq(key,E.ADMIN_KEY))return next();
+  res.status(401).json({error:'Forbidden'});
+})};
 
 /* ---------- auth: email OTP + hardware lock ---------- */
 /* ---------- device registration: the phone is the account, no email or code ---------- */

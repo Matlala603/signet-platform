@@ -6,6 +6,34 @@ module.exports=({app,q,auth,admin,rank,RANK})=>{
   const bump=()=>q("insert into settings values('revision','1') on conflict(key) do update set value=(settings.value::bigint+1)::text");
   const slug=s=>String(s).trim().toLowerCase().replace(/[^a-z0-9_-]+/g,'-');
 
+/* Lets the admin set SNI / Host once in the form instead of hand-editing every link.
+   Only standard Xray fields (tlsSettings.serverName, wsSettings.headers.Host, or a link's
+   own sni=/host= query params) are touched -- no cloaking or injection behavior is added. */
+function applyOverrides(config,sni,host){
+  sni=String(sni||'').trim();host=String(host||'').trim();
+  if(!sni&&!host)return config;
+  const raw=String(config).trim();
+  if(raw.startsWith('{')){
+    let obj;try{obj=JSON.parse(raw)}catch{return config}
+    for(const ob of obj.outbounds||[]){
+      const ss=ob.streamSettings;if(!ss)continue;
+      if(sni&&ss.tlsSettings)ss.tlsSettings.serverName=sni;
+      if(host&&ss.network==='ws'){ss.wsSettings=ss.wsSettings||{};ss.wsSettings.headers=ss.wsSettings.headers||{};ss.wsSettings.headers.Host=host}
+    }
+    return JSON.stringify(obj);
+  }
+  if(/^(vless|vmess|trojan):\/\//i.test(raw)){
+    try{
+      const u=new URL(raw);
+      if(sni)u.searchParams.set('sni',sni);
+      if(host)u.searchParams.set('host',host);
+      return u.toString();
+    }catch{return config}
+  }
+  return config; // ss:// and anything else: no TLS/host fields to override
+}
+
+
   app.get('/api/health',(req,res)=>res.json({ok:true,time:new Date()}));
   app.get('/api/info',async(req,res)=>{const s=await get();res.json({about:s.about||'',support_contact:s.support_contact||'',maintenance:s.maintenance||''})});
 
@@ -24,9 +52,10 @@ module.exports=({app,q,auth,admin,rank,RANK})=>{
   app.get('/admin/settings',admin,async(req,res)=>res.json(await get()));
   app.put('/admin/settings',admin,async(req,res)=>{for(const k of KEYS)if(req.body[k]!==undefined)await q('insert into settings values($1,$2) on conflict(key) do update set value=$2',[k,String(req.body[k])]);await bump();res.json({ok:true})});
   app.post('/admin/servers',admin,async(req,res)=>{
-    const b=req.body,cfg=String(b.config||'').trim();
+    const b=req.body;let cfg=String(b.config||'').trim();
     if(!b.id||!b.name||!cfg)return res.status(400).json({error:'Add an id, a name and the server config'});
     if(cfg.startsWith('{')&&!isJson(cfg))return res.status(400).json({error:'The config is not valid JSON'});
+    cfg=applyOverrides(cfg,b.sni,b.host);
     await q(`insert into servers(id,name,country,city,protocol,tier,priority,network_id,enabled,config) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
       on conflict(id) do update set name=$2,country=$3,city=$4,protocol=$5,tier=$6,priority=$7,network_id=$8,enabled=$9,config=$10`,
       [slug(b.id),b.name,b.country||'',b.city||'',b.protocol||'standard',RANK[b.tier]?b.tier:'standard',+b.priority||100,b.network_id?slug(b.network_id):null,b.enabled!=='false',cfg]);
@@ -50,9 +79,10 @@ module.exports=({app,q,auth,admin,rank,RANK})=>{
     file(res,x.name,{v:1,name:x.name,country:x.country,city:x.city,protocol:x.protocol,tier:x.tier,exp:null,note:'',config:x.config});
   });
   app.post('/admin/configfile',admin,async(req,res)=>{
-    const b=req.body,cfg=String(b.config||'').trim();
+    const b=req.body;let cfg=String(b.config||'').trim();
     if(!b.name||!cfg)return res.status(400).json({error:'Add a name and the server config'});
     if(cfg.startsWith('{')&&!isJson(cfg))return res.status(400).json({error:'The config is not valid JSON'});
+    cfg=applyOverrides(cfg,b.sni,b.host);
     const exp=b.exp?new Date(b.exp+'T23:59:59.000Z').toISOString():null;
     file(res,b.name,{v:1,name:String(b.name).slice(0,60),country:String(b.country||'').slice(0,40),city:String(b.city||'').slice(0,40),protocol:String(b.protocol||'standard'),tier:RANK[b.tier]?b.tier:'standard',exp,note:String(b.note||'').slice(0,200),config:cfg});
   });
