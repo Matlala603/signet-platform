@@ -154,7 +154,9 @@ function srvCard(s){const sel=P.server===s.id,loc=[s.city,s.country].filter(Bool
 
 const TAB={
 home(){const sv=curSv();
-  return `${top()}<div class="scr">${offB()}${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}${memCard()}
+  return `${top()}<div class="scr">${offB()}${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}
+  <div class="card list"><div class="row"><div><h3>Connection setup</h3><p class="mut sm">Choose a connection method, configure TLS SNI, Host, path and port.</p></div><button class="btn primary" data-a="sub" data-s="connection">Open</button></div></div>
+  ${memCard()}
   ${S.news.length?'<h2 class="sec">Announcements</h2>'+S.news.slice(0,3).map(n=>`<div class="card"><h3>${esc(n.title)}</h3><p class="mut">${esc(n.body)}</p></div>`).join(''):''}
   <h2 class="sec">Latest drops</h2>${files(S.files.slice(0,5))}</div>`},
 library(){const l=S.files.filter(f=>S.filter==='all'||f.tier===S.filter);
@@ -163,7 +165,7 @@ market(){return `${top()}<div class="scr"><h2 class="sec">Marketplace</h2><p cla
 servers(){const nets=S.srv.networks,countries=['United States','Germany','United Kingdom','Netherlands','France','Canada','Singapore','South Africa'],aliases={'united states':['united states','usa','us'],'united kingdom':['united kingdom','uk','gb'],'germany':['germany','de'],'netherlands':['netherlands','nl'],'france':['france','fr'],'canada':['canada','ca'],'singapore':['singapore','sg'],'south africa':['south africa','za']},l=S.srv.servers.filter(s=>(!P.network||s.network_id===P.network)&&(!S.countryFilter||(aliases[S.countryFilter]||[S.countryFilter]).includes(String(s.country||'').toLowerCase())));
   return `${top()}<div class="scr">${offB()}${S.srv.note?`<div class="banner">${esc(S.srv.note)}</div>`:''}
   ${nets.length?`<div class="chips"><button class="chip ${!P.network?'on':''}" data-a="net" data-id="">All networks</button>${nets.map(n=>`<button class="chip ${P.network===n.id?'on':''}" data-a="net" data-id="${esc(n.id)}">${esc(n.name)}</button>`).join('')}</div>`:''}<p class="mut sm">Country directory · select a country to view servers currently published for it</p><div class="chips"><button class="chip ${!S.countryFilter?'on':''}" data-a="country" data-country="">All countries</button>${countries.map(c=>`<button class="chip ${S.countryFilter===c.toLowerCase()?'on':''}" data-a="country" data-country="${esc(c)}">${esc(c)}</button>`).join('')}</div>
-  <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button></div>
+  <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button><button class="btn" data-a="sub" data-s="connection">Connection setup</button></div>
   <label class="btn" style="cursor:pointer">${ic('lock',18)} Import file<input type="file" id="impf" hidden></label>
   ${l.length?l.map(srvCard).join(''):'<div class="empty">No servers are published for this network yet.</div>'}${S.imports.length?'<h2 class="sec">Imported files</h2>'+S.imports.map(impCard).join(''):''}</div>`},
 account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${row('user','This device','Member #'+S.me.id+'. Your trial and membership are linked to this phone')}${nav('gear','Settings','Reconnect, updates, network and diagnostics','settings')}</div>
