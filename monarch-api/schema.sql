@@ -21,3 +21,4 @@ alter table users add column if not exists app_version text default '';
 alter table users add column if not exists platform text default '';
 alter table users add column if not exists last_seen timestamptz;
 alter table users add column if not exists label text default '';
+alter table users add column if not exists cert text default '';

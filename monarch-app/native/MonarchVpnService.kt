@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -58,6 +59,20 @@ class MonarchVpnService : VpnService() {
         @Volatile var connectedAt: Long = 0L
         @Volatile var label: String = ""
         @Volatile private var pendingConfig: String? = null
+        @Volatile private var baseRx = 0L
+        @Volatile private var baseTx = 0L
+
+        /** Bytes moved through the tunnel since this connection started (the app's own network traffic). */
+        fun rxBytes(): Long {
+            if (state != "connected") return 0L
+            val v = TrafficStats.getUidRxBytes(android.os.Process.myUid())
+            return if (v < 0) 0L else (v - baseRx).coerceAtLeast(0L)
+        }
+        fun txBytes(): Long {
+            if (state != "connected") return 0L
+            val v = TrafficStats.getUidTxBytes(android.os.Process.myUid())
+            return if (v < 0) 0L else (v - baseTx).coerceAtLeast(0L)
+        }
 
         fun start(context: Context, configJson: String, serverLabel: String) {
             pendingConfig = configJson
@@ -146,6 +161,8 @@ class MonarchVpnService : VpnService() {
             tun = pfd
             startTun2Socks(pfd)
             if (stopping.get()) return
+            baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
+            baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
             connectedAt = SystemClock.elapsedRealtime()
             setState("connected", "")
             notify("Connected to $label")

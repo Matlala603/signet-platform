@@ -28,9 +28,22 @@ jobs:
       - run: npm install
       - run: npx cap add android
       - name: Add VPN engine to the Android project
+        env:
+          FILE_KEY: ${{ secrets.FILE_KEY }}
         run: python3 native/setup_android.py
       - run: npx capacitor-assets generate --android
       - run: npx cap sync android
+      - name: Use the fixed signing key
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+            echo "Using the fixed signing key"
+          else
+            echo "No fixed signing key set. Each build will look like a new device."
+          fi
       - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
       - name: Name the APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk Monarch.apk

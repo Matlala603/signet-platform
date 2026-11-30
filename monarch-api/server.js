@@ -17,12 +17,15 @@ const lim=rateLimit({windowMs:600000,max:40});
 app.post('/api/auth/device',lim,async(req,res)=>{
   const d=req.body.device;
   if(!d||!d.id||String(d.id).length<8)return res.status(400).json({error:'Device could not be verified'});
+  if(d.userId!==undefined&&+d.userId!==0)return res.status(403).json({error:'Monarch cannot run in a cloned app or a second space. Use your main profile'});
+  const want=String(E.APP_CERT_SHA256||'').toLowerCase().replace(/[^0-9a-f]/g,'');
+  if(want&&String(d.cert||'').toLowerCase()!==want)return res.status(403).json({error:'This copy of Monarch is not genuine. Install the official app'});
   const dh=sha(E.DEVICE_SALT+[d.id,d.manufacturer,d.model].join('|'));
   const c=(v,n)=>String(v||'').slice(0,n);
-  const[u]=await q(`insert into users(device_hash,tier,expires_at,manufacturer,model,os_version,app_version,platform,last_seen)
-    values($1,'standard',now()+interval '3 days',$2,$3,$4,$5,$6,now())
-    on conflict(device_hash) do update set last_seen=now(),manufacturer=$2,model=$3,os_version=$4,app_version=$5,platform=$6 returning *`,
-    [dh,c(d.manufacturer,40),c(d.model,60),c(d.osVersion,20),c(d.appVersion,20),c(d.platform,20)]);
+  const[u]=await q(`insert into users(device_hash,tier,expires_at,manufacturer,model,os_version,app_version,platform,last_seen,cert)
+    values($1,'standard',now()+interval '3 days',$2,$3,$4,$5,$6,now(),$7)
+    on conflict(device_hash) do update set last_seen=now(),manufacturer=$2,model=$3,os_version=$4,app_version=$5,platform=$6,cert=$7 returning *`,
+    [dh,c(d.manufacturer,40),c(d.model,60),c(d.osVersion,20),c(d.appVersion,20),c(d.platform,20),c(d.cert,100)]);
   if(u.banned)return res.status(403).json({error:'This device has been suspended'});
   res.json({token:jwt.sign({id:u.id,dh},E.JWT_SECRET,{expiresIn:'365d'}),user:pub(u)});
 });
@@ -119,6 +122,7 @@ app.post('/admin/files',admin,up.single('file'),async(req,res)=>{
   await q('insert into files(title,description,tier,price_cents,path,size,mime) values($1,$2,$3,$4,$5,$6,$7)',[b.title,b.description||'',RANK[b.tier]?b.tier:'standard',cents(b.price),f.filename,f.size,f.mimetype]);res.json({ok:true});
 });
 app.patch('/admin/files/:id',admin,async(req,res)=>{const b=req.body;if(RANK[b.tier])await q('update files set tier=$1 where id=$2',[b.tier,req.params.id]);if(b.price!==undefined)await q('update files set price_cents=$1 where id=$2',[cents(b.price),req.params.id]);res.json({ok:true})});
+app.delete('/admin/users/:id',admin,async(req,res)=>{const id=+req.params.id;await q('delete from tickets where user_id=$1',[id]);await q('update payments set user_id=null where user_id=$1',[id]);await q('delete from users where id=$1',[id]);res.json({ok:true})});
 app.delete('/admin/:t/:id',admin,async(req,res)=>{
   if(!['files','announcements','coupons'].includes(req.params.t))return res.sendStatus(404);
   const[r]=await q(`delete from ${req.params.t} where ${T[req.params.t]}=$1 returning *`,[req.params.id]);
@@ -139,5 +143,5 @@ app.patch('/admin/users/:id',admin,async(req,res)=>{
   res.json({ok:true});
 });
 
-app.use((e,req,res,n)=>{console.error(e);if(res.headersSent)return;res.status(500).json({error:'Something went wrong. Try again'})});
+app.use((e,req,res,n)=>{console.error(e);if(res.headersSent)return;res.status(500).json({error:e.userMessage||'Something went wrong. Try again'})});
 pool.query(fs.readFileSync(path.join(__dirname,'schema.sql'),'utf8')).then(()=>app.listen(E.PORT||3000,()=>console.log('Monarch API running'))).catch(e=>{console.error(e);process.exit(1)});

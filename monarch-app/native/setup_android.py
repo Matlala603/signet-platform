@@ -11,6 +11,11 @@ if not eng.is_dir():
 for f in pathlib.Path('native').glob('*.kt'):
     shutil.copy(f, pkg / 'vpn' / f.name)
 shutil.copy('native/MainActivity.java', pkg / 'MainActivity.java')
+import os
+key = os.environ.get('FILE_KEY', '').strip()
+if not re.fullmatch(r'[0-9a-fA-F]{64}', key):
+    sys.exit('FILE_KEY secret is missing. Add a 64 character hex key as a GitHub secret named FILE_KEY.')
+(pkg / 'vpn' / 'MonarchKeys.kt').write_text('package com.kanairy.monarch.vpn\n\nobject MonarchKeys {\n    const val FILE_KEY_HEX = "%s"\n}\n' % key.lower())
 shutil.copytree(eng, main, dirs_exist_ok=True)
 
 def edit(path, fn):

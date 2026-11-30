@@ -1,4 +1,5 @@
 /* Server catalog, networks, app updates and info. Response shapes follow the SafeKeep backend contract so the native engine can consume them. */
+const { seal } = require('./crypto');
 const isJson=v=>{try{JSON.parse(v);return true}catch{return false}};
 module.exports=({app,q,auth,admin,rank,RANK})=>{
   const get=async()=>Object.fromEntries((await q('select * from settings')).map(r=>[r.key,r.value]));
@@ -13,7 +14,7 @@ module.exports=({app,q,auth,admin,rank,RANK})=>{
     const s=await get(),r=rank(req.user),all=req.query.all==='1';
     const nets=await q('select * from networks where enabled order by priority,name');
     const rows=await q('select * from servers where enabled order by priority,name');
-    const servers=rows.map(x=>{const locked=RANK[x.tier]>r;return{id:x.id,name:x.name,country:x.country,city:x.city,protocol:x.protocol,enabled:true,priority:x.priority,package_id:x.tier,network_id:x.network_id||null,locked,...(locked?{}:{config_json:x.config})}}).filter(x=>all||!x.locked);
+    const servers=rows.map(x=>{const locked=RANK[x.tier]>r;return{id:x.id,name:x.name,country:x.country,city:x.city,protocol:x.protocol,enabled:true,priority:x.priority,package_id:x.tier,network_id:x.network_id||null,locked,...(locked?{}:{blob:seal({v:1,name:x.name,country:x.country,city:x.city,protocol:x.protocol,tier:x.tier,exp:null,note:'',config:x.config}).toString('base64')})}}).filter(x=>all||!x.locked);
     res.json({revision:+(s.revision||1),issued_at:new Date().toISOString(),update_mode:s.update_mode==='force'?'force':'prompt',force_update:s.update_mode==='force',note:s.note||'',servers,networks:nets.map(n=>({id:n.id,name:n.name,carrier:n.carrier,icon:n.icon,detail:n.detail,package_id:n.tier,priority:n.priority,enabled:true}))});
   });
   app.get('/api/v1/app/update',async(req,res)=>{const s=await get();res.json({version_code:+s.version_code||0,version_name:s.version_name||'',required:s.required==='true',apk_url:s.apk_url||'',sha256:s.sha256||'',release_notes:s.release_notes||'',size_bytes:+s.size_bytes||0})});
@@ -41,4 +42,18 @@ module.exports=({app,q,auth,admin,rank,RANK})=>{
     await bump();res.json({ok:true});
   });
   app.delete('/admin/networks/:id',admin,async(req,res)=>{await q('delete from networks where id=$1',[req.params.id]);await bump();res.json({ok:true})});
+
+  /* encrypted config files made in the admin panel */
+  const file=(res,name,obj)=>{res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition',`attachment; filename="${slug(name)||'config'}.monarch"`);res.send(seal(obj))};
+  app.get('/admin/servers/:id/export',admin,async(req,res)=>{
+    const[x]=await q('select * from servers where id=$1',[req.params.id]);if(!x)return res.status(404).json({error:'Server not found'});
+    file(res,x.name,{v:1,name:x.name,country:x.country,city:x.city,protocol:x.protocol,tier:x.tier,exp:null,note:'',config:x.config});
+  });
+  app.post('/admin/configfile',admin,async(req,res)=>{
+    const b=req.body,cfg=String(b.config||'').trim();
+    if(!b.name||!cfg)return res.status(400).json({error:'Add a name and the server config'});
+    if(cfg.startsWith('{')&&!isJson(cfg))return res.status(400).json({error:'The config is not valid JSON'});
+    const exp=b.exp?new Date(b.exp+'T23:59:59.000Z').toISOString():null;
+    file(res,b.name,{v:1,name:String(b.name).slice(0,60),country:String(b.country||'').slice(0,40),city:String(b.city||'').slice(0,40),protocol:String(b.protocol||'standard'),tier:RANK[b.tier]?b.tier:'standard',exp,note:String(b.note||'').slice(0,200),config:cfg});
+  });
 };
