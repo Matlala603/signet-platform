@@ -73,7 +73,7 @@ def patch_app_gradle(text: str) -> str:
             1,
         )
     code = int(os.environ.get('MONARCH_VERSION_CODE', '4'))
-    name = os.environ.get('MONARCH_VERSION_NAME', '1.4.1')
+    name = os.environ.get('MONARCH_VERSION_NAME', '1.4.3')
     changed, code_count = re.subn(r'versionCode\s+\d+', f'versionCode {code}', changed, count=1)
     changed, name_count = re.subn(
         r"versionName\s+(['\"])[^'\"]+\1",
@@ -133,4 +133,4 @@ def patch_manifest(text: str) -> str:
 
 
 edit(main / 'AndroidManifest.xml', patch_manifest)
-print('Monarch VPN engine injected; Android version set to ' + os.environ.get('MONARCH_VERSION_NAME', '1.4.1'))
+print('Monarch VPN engine injected; Android version set to ' + os.environ.get('MONARCH_VERSION_NAME', '1.4.3'))

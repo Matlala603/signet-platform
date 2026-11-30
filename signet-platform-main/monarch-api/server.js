@@ -34,7 +34,9 @@ app.post('/api/auth/device',lim,async(req,res)=>{
   if(d.userId!==undefined&&+d.userId!==0)return res.status(403).json({error:'Monarch cannot run in a cloned app or a second space. Use your main profile'});
   const want=String(E.APP_CERT_SHA256||'').toLowerCase().replace(/[^0-9a-f]/g,'');
   if(want&&String(d.cert||'').toLowerCase()!==want)return res.status(403).json({error:'This copy of Monarch is not genuine. Install the official app'});
-  const dh=sha(E.DEVICE_SALT+[d.id,d.manufacturer,d.model].join('|'));
+  // Device identity must depend only on the stable app-scoped Android ID.
+  // Manufacturer/model can change after OS updates and must not create duplicate accounts.
+  const dh=sha(E.DEVICE_SALT+'|'+String(d.id));
   const c=(v,n)=>String(v||'').slice(0,n);
   const[u]=await q(`insert into users(device_hash,tier,expires_at,manufacturer,model,os_version,app_version,platform,last_seen,cert)
     values($1,'standard',now()+interval '3 days',$2,$3,$4,$5,$6,now(),$7)
