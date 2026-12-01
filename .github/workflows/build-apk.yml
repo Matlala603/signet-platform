@@ -37,7 +37,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
 
       - name: Verify bundled engine files
         working-directory: monarch-app/engine
