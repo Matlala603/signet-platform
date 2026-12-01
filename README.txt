@@ -1,5 +1,6 @@
-MONARCH - one download, two repos
+MONARCH 1.4.5
 
-monarch-api/  -> upload these files to your backend repo (the one Pxxl deploys). Contains google.js.
-monarch-app/  -> upload these files to your app repo (the one GitHub builds the APK from).
-                 build-apk.yml goes to .github/workflows/build-apk.yml in that repo.
+monarch-api/  backend and admin panel (npm start from the repository root)
+monarch-app/  Android app (built by .github/workflows/build-apk.yml)
+test/         automated tests (npm test)
+docs/         setup, file format, Pxxl notes and the validation report

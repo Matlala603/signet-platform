@@ -8,7 +8,6 @@ object BinaryInstaller {
         val outDir = File(context.filesDir, "xray").apply { mkdirs() }
         copyAsset(context, "xray/geoip.dat", File(outDir, "geoip.dat"))
         copyAsset(context, "xray/geosite.dat", File(outDir, "geosite.dat"))
-        ensureExecutableFromNativeLib(context, "pdnsd")
         ensureExecutableFromNativeLib(context, "vtun2socks")
     }
 

@@ -1,0 +1,11 @@
+bdb30503231c917923a3871c1699dc8e509421b6ac90cc0721b05a61413c9021  src/main/assets/friend/libv2ray_classes.dex
+8cf3dac7d99e428a380bd3aa1330f57718a794d45fe4f9dd20077c010dc0bcdb  src/main/assets/xray/geoip.dat
+1cef268aba784cf84196b6576698c0308e6e8bde8bc27a3e7d5b7c4983e06bf8  src/main/assets/xray/geosite.dat
+08f8922319958d56118d3f622b56666298d92234aeedcc401047b5602121d614  src/main/jniLibs/arm64-v8a/libconscrypt_jni.so
+86fb2698c4cbec8775f9aab0742bf3c4bbec111c61421d4a3b1a4eb408deaf90  src/main/jniLibs/arm64-v8a/libdns.so
+dba30f0041b7430340e8e26837d11954765be220d35a969326b7269a1bdf295e  src/main/jniLibs/arm64-v8a/libgojni.so
+30872debd4101171764c43ed8d83e970a0b08dfb3f682f261daedbd2386a5823  src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so
+6e504c3359066e289c0d07fb82599fa2a41d163050507eac1c1e4556a60cd60d  src/main/jniLibs/arm64-v8a/libmmkv.so
+79f63ddd30befdbe122afd5d74f1c36ec07d0f8af93844c4058c9aee8a3c64ad  src/main/jniLibs/arm64-v8a/libpdnsd.so
+9bc01af4dd035e9dc183aef59634c3d9a51bd9f809d95c5d9408a71ac3f85ae0  src/main/jniLibs/arm64-v8a/libtoolChecker.so
+ecd1ea61db76a3bd3fd0c9f91ddad5248ad932a1c57a9ca71174a09137d91123  src/main/jniLibs/arm64-v8a/libvtun2socks.so
