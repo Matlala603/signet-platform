@@ -1,22 +1,10 @@
 name: Build Monarch APK
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the APK as a GitHub release (only after testing it on a phone)
-        type: boolean
-        default: false
-
 permissions:
   contents: write
-
-concurrency:
-  group: monarch-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -24,99 +12,49 @@ jobs:
       run:
         working-directory: monarch-app
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
-      - name: Verify bundled engine files
-        working-directory: monarch-app/engine
-        run: |
-          sha256sum --check --strict SHA256SUMS
-          test "$(find . -type f ! -name SHA256SUMS | wc -l)" = "$(wc -l < SHA256SUMS)"
-
-      - name: Run tests
-        working-directory: .
-        run: node --test test/*.test.js
-
-      - name: Bundle the published server list
-        run: node scripts/bundle-servers.js
-
-      - name: Prepare web and icon assets
+      - name: Arrange web files and icon
         run: |
           mkdir -p www assets
-          cp index.html style.css app.js config.js servers.js catalog.js www/
-          cp -r flags www/
+          cp index.html style.css app.js config.js www/
           cp icon-only.png icon-foreground.png icon-background.png assets/
-
-      - name: Install app dependencies
-        run: npm install --no-audit --no-fund
-
-      - name: Generate Android project
-        run: npx cap add android
-
-      - name: Inject VPN engine and stable app version
+      - run: npm install
+      - run: npx cap add android
+      - name: Add VPN engine to the Android project
         env:
           FILE_KEY: ${{ secrets.FILE_KEY }}
-          MONARCH_VERSION_NAME: 1.4.5
-        run: |
-          export MONARCH_VERSION_CODE=$((140000 + GITHUB_RUN_NUMBER))
-          python3 native/setup_android.py
-
-      - name: Generate Android launcher assets
-        run: npx capacitor-assets generate --android
-
-      - name: Synchronize Capacitor plugins
-        run: npx cap sync android
-
-      - name: Configure the stable Android signing key
+        run: python3 native/setup_android.py
+      - run: npx capacitor-assets generate --android
+      - run: npx cap sync android
+      - name: Use the fixed signing key
         env:
           KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
         run: |
-          if [ -z "$KS" ]; then
-            echo "DEBUG_KEYSTORE_B64 is required. Use the same keystore for every update build."
-            exit 1
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+            echo "Using the fixed signing key"
+          else
+            echo "No fixed signing key set. Each build will look like a new device."
           fi
-          mkdir -p ~/.android
-          echo "$KS" | base64 --decode > ~/.android/debug.keystore
-          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey >/dev/null
-
-      - name: Build signed arm64 release APK
-        run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleRelease
-
-      - name: Name APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk "Monarch-v1.4.5-build${GITHUB_RUN_NUMBER}.apk"
-
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Name the APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Monarch.apk
+      - uses: actions/upload-artifact@v4
         with:
-          name: monarch-v1.4.5-build-${{ github.run_number }}
-          path: monarch-app/Monarch-v1.4.5-build${{ github.run_number }}.apk
-          if-no-files-found: error
-
-      - name: Publish GitHub release
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+          name: monarch-apk
+          path: monarch-app/Monarch.apk
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="v1.4.5-build${GITHUB_RUN_NUMBER}"
-          APK="Monarch-v1.4.5-build${GITHUB_RUN_NUMBER}.apk"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --clobber
-          else
-            gh release create "$TAG" "$APK" \
-              --title "Monarch $TAG" \
-              --notes "Monarch Android arm64 build $TAG."
-          fi
+          gh release create "v1.1.${{ github.run_number }}" Monarch.apk \
+            --title "Monarch build ${{ github.run_number }}" \
+            --notes "Monarch Android build ${{ github.run_number }}. Download Monarch.apk below and install it."

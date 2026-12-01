@@ -10,34 +10,20 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
-import java.io.Closeable
 import java.io.File
 import java.io.FileDescriptor
-import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Monarch tunnel: Xray core (libgojni) -> local SOCKS 10808; vtun2socks moves the Android TUN into it.
- * DNS goes to a local Xray inbound and leaves through the proxy, never directly over the phone's network.
- * Every engine operation runs on one thread; a generation number cancels work that has been superseded.
- * While reconnecting the TUN stays open, so apps cannot fall back to the unprotected network.
- */
+/** Monarch tunnel: Xray core (libgojni) -> local SOCKS 10808, vtun2socks moves the Android TUN into it, pdnsd answers DNS. */
 class MonarchVpnService : VpnService() {
     companion object {
         private const val TAG = "MonarchVpn"
@@ -54,10 +40,7 @@ class MonarchVpnService : VpnService() {
         private const val SOCKS_PORT = 10808
         private const val DNS_BIND = "127.0.0.1"
         private const val DNS_PORT = 15053
-        private const val HEALTH_SECONDS = 30L
-        private val RETRY_SECONDS = longArrayOf(2, 4, 8, 16, 30)
-        private val engine = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "monarch-engine") }
-        private val generation = AtomicInteger()
+        private val FALLBACK_DNS = listOf("1.1.1.1", "8.8.8.8")
         private val ring = ArrayList<String>()
 
         /** Keeps the last 200 engine events so Diagnostics can show what the core is doing. */
@@ -75,7 +58,7 @@ class MonarchVpnService : VpnService() {
         @Volatile var message: String = ""
         @Volatile var connectedAt: Long = 0L
         @Volatile var label: String = ""
-        @Volatile private var pending: Session? = null
+        @Volatile private var pendingConfig: String? = null
         @Volatile private var baseRx = 0L
         @Volatile private var baseTx = 0L
 
@@ -91,8 +74,8 @@ class MonarchVpnService : VpnService() {
             return if (v < 0) 0L else (v - baseTx).coerceAtLeast(0L)
         }
 
-        fun start(context: Context, configJson: String, serverLabel: String, autoReconnect: Boolean, dns: String) {
-            pending = Session(configJson, autoReconnect, dns)
+        fun start(context: Context, configJson: String, serverLabel: String) {
+            pendingConfig = configJson
             label = serverLabel
             state = "starting"
             message = "Preparing"
@@ -113,198 +96,85 @@ class MonarchVpnService : VpnService() {
         }
     }
 
-    private class Session(val config: String, val autoReconnect: Boolean, val dns: String)
-    private class Cancelled : RuntimeException()
-
-    private val main = Handler(Looper.getMainLooper())
-    private var session: Session? = null
+    private val stopping = AtomicBoolean(false)
+    private var worker: Thread? = null
     private var core: FriendLibv2rayBridge? = null
+    private var pdnsd: ProcHandle? = null
     private var vtun: ProcHandle? = null
     private var tun: ParcelFileDescriptor? = null
-    private var retry: ScheduledFuture<*>? = null
-    private var health: ScheduledFuture<*>? = null
-    private var netCallback: ConnectivityManager.NetworkCallback? = null
-    private var network: Network? = null
-    private var everConnected = false
-    private var attempts = 0
-    private var healthFailures = 0
     private var localDnsPort = DNS_PORT
-    @Volatile private var engineEpoch = 0
-    @Volatile private var probe: Closeable? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CONNECT -> {
                 logLine("connect requested: $label")
                 goForeground("Connecting")
-                val next = pending
-                pending = null
-                if (next == null || next.config.isBlank()) {
+                val cfg = pendingConfig
+                if (cfg.isNullOrBlank()) {
                     setState("error", "No server config")
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                val g = supersede()
-                onEngine {
-                    stopSession()
-                    if (g != generation.get()) return@onEngine
-                    session = next
-                    setState("starting", "Preparing")
-                    watchNetwork(g)
-                    establish(g)
-                }
+                teardown()
+                stopping.set(false)
+                worker = Thread({ connect(cfg) }, "monarch-connect").also { it.start() }
             }
             ACTION_DISCONNECT -> {
                 goForeground("Disconnecting")
-                shutdown(startId)
+                teardown()
+                setState("idle", "")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
             else -> stopSelf()
         }
         return START_NOT_STICKY
     }
 
-    override fun onRevoke() = shutdown(null)
+    override fun onRevoke() {
+        teardown()
+        setState("idle", "")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
 
     override fun onDestroy() {
-        supersede()
-        onEngine {
-            stopSession()
-            if (state != "error" && pending == null) setState("idle", "")
-        }
+        teardown()
+        if (state != "error") setState("idle", "")
         super.onDestroy()
     }
 
-    /** Cancels whatever the engine thread is doing and returns the new generation number. */
-    private fun supersede(): Int {
-        val g = generation.incrementAndGet()
-        runCatching { probe?.close() }
-        return g
-    }
-
-    private fun onEngine(block: () -> Unit) {
-        engine.execute { try { block() } catch (t: Throwable) { logLine("engine: ${t.javaClass.simpleName}: ${t.message}") } }
-    }
-
-    private fun shutdown(startId: Int?) {
-        val g = supersede()
-        onEngine {
-            stopSession()
-            if (g != generation.get()) return@onEngine
-            setState("idle", "")
-            finishService(g, startId)
-        }
-    }
-
-    private fun finishService(g: Int, startId: Int?) {
-        main.post {
-            if (g != generation.get()) return@post
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            if (startId == null) stopSelf() else stopSelf(startId)
-        }
-    }
-
-    private fun ensureCurrent(g: Int) { if (g != generation.get()) throw Cancelled() }
-
-    private fun establish(g: Int) {
-        val s = session ?: return
-        if (g != generation.get()) return
-        val phase = if (everConnected) "reconnecting" else "starting"
+    private fun connect(configJson: String) {
         try {
-            setState(phase, "Starting secure core")
+            setState("starting", "Starting secure core")
             BinaryInstaller.installAll(this)
-            localDnsPort = freeUdpPort(DNS_PORT)
-            startCore(XrayConfigFactory.withTunnelDns(s.config, localDnsPort, s.dns))
-            waitForPort(g, SOCKS_HOST, SOCKS_PORT, 8_000L)
-            setState(phase, "Testing the server")
+            val resolvers = underlyingDns().ifEmpty { FALLBACK_DNS }
+            startCore(configJson)
+            waitForPort(SOCKS_HOST, SOCKS_PORT, 8_000L)
+            setState("starting", "Testing the server")
             verifyUpstream()
-            ensureCurrent(g)
-            setState(phase, "Testing DNS through the server")
-            verifyDns(g)
-            setState(phase, "Opening tunnel")
-            val pfd = tun ?: buildTun(s.dns) ?: throw IllegalStateException("Android did not allow the VPN tunnel")
+            setState("starting", "Preparing DNS")
+            startPdnsd(resolvers)
+            setState("starting", "Opening tunnel")
+            val pfd = buildTun() ?: throw IllegalStateException("Android did not allow the VPN tunnel")
             tun = pfd
-            startTun2Socks(g, pfd)
-            ensureCurrent(g)
-            if (!everConnected) {
-                baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
-                baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
-                connectedAt = SystemClock.elapsedRealtime()
-            }
-            everConnected = true
-            attempts = 0
-            healthFailures = 0
+            startTun2Socks(pfd)
+            if (stopping.get()) return
+            baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
+            baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
+            connectedAt = SystemClock.elapsedRealtime()
             setState("connected", "")
             notify("Connected to $label")
-            health?.cancel(false)
-            health = engine.scheduleWithFixedDelay({ checkHealth(g) }, HEALTH_SECONDS, HEALTH_SECONDS, TimeUnit.SECONDS)
-        } catch (c: Cancelled) {
-            // A newer connect or disconnect is queued and cleans up.
         } catch (t: Throwable) {
-            if (g != generation.get()) return
             logLine("error: ${t.javaClass.simpleName}: ${t.message}")
-            if (everConnected && s.autoReconnect) retryLater(g) else fail(g, t.message?.take(140) ?: "Connection failed")
-        }
-    }
-
-    private fun checkHealth(g: Int) {
-        if (g != generation.get() || state != "connected") return
-        try {
-            verifyUpstream()
-            healthFailures = 0
-        } catch (t: Throwable) {
-            if (g != generation.get()) return
-            healthFailures++
-            logLine("health check failed ($healthFailures): ${t.message}")
-            if (healthFailures >= 2) dropped(g, "The server stopped responding")
-        }
-    }
-
-    /** The connection was up and has been lost. */
-    private fun dropped(g: Int, reason: String) {
-        if (g != generation.get() || state != "connected") return
-        logLine("connection lost: $reason")
-        if (session?.autoReconnect == true) {
-            attempts = 0
-            retryLater(g)
-        } else fail(g, reason)
-    }
-
-    private fun retryLater(g: Int) {
-        stopEngine()
-        val wait = RETRY_SECONDS[attempts.coerceAtMost(RETRY_SECONDS.size - 1)]
-        attempts++
-        setState("reconnecting", "Reconnecting in $wait s. Traffic is paused")
-        notify("Reconnecting to $label. Traffic is paused")
-        retry?.cancel(false)
-        retry = engine.schedule({ establish(g) }, wait, TimeUnit.SECONDS)
-    }
-
-    private fun fail(g: Int, reason: String) {
-        stopSession()
-        setState("error", reason)
-        finishService(g, null)
-    }
-
-    private fun watchNetwork(g: Int) {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        // Monarch itself is excluded from the VPN, so its default network is the physical one.
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(found: Network) {
-                onEngine {
-                    if (g != generation.get()) return@onEngine
-                    if (cm.getNetworkCapabilities(found)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return@onEngine
-                    val before = network
-                    network = found
-                    if (before == null || before == found) return@onEngine
-                    logLine("network changed")
-                    if (state == "connected") dropped(g, "The network changed. Tap Connect again")
-                    else if (state == "reconnecting") { attempts = 0; retryLater(g) }
-                }
+            if (!stopping.get()) {
+                teardown()
+                setState("error", t.message?.take(140) ?: "Connection failed")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
-        runCatching { cm.registerDefaultNetworkCallback(callback); netCallback = callback }
-            .onFailure { logLine("network watch unavailable: ${it.message}") }
     }
 
     private fun startCore(config: String) {
@@ -320,11 +190,11 @@ class MonarchVpnService : VpnService() {
         }
     }
 
-    private fun waitForPort(g: Int, host: String, port: Int, timeoutMs: Long) {
+    private fun waitForPort(host: String, port: Int, timeoutMs: Long) {
         val deadline = System.currentTimeMillis() + timeoutMs
         var last: Throwable? = null
         while (System.currentTimeMillis() < deadline) {
-            ensureCurrent(g)
+            if (stopping.get()) throw IllegalStateException("Cancelled")
             try {
                 Socket().use { it.connect(InetSocketAddress(host, port), 400) }
                 return
@@ -341,7 +211,6 @@ class MonarchVpnService : VpnService() {
         val host = "connectivitycheck.gstatic.com"
         try {
             Socket().use { s ->
-                probe = s
                 s.connect(InetSocketAddress(SOCKS_HOST, SOCKS_PORT), 3_000)
                 s.soTimeout = 15_000
                 val out = s.getOutputStream()
@@ -381,46 +250,35 @@ class MonarchVpnService : VpnService() {
         }
     }
 
-    /** Asks the local DNS inbound a real question. If no answer comes back through the server, we do not claim Connected. */
-    private fun verifyDns(g: Int) {
-        val name = "connectivitycheck.gstatic.com"
-        val query = java.io.ByteArrayOutputStream()
-        query.write(byteArrayOf(0x4d, 0x6e, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-        name.split('.').forEach { query.write(it.length); query.write(it.toByteArray(Charsets.US_ASCII)) }
-        query.write(byteArrayOf(0, 0, 1, 0, 1))
-        val data = query.toByteArray()
-        repeat(3) {
-            ensureCurrent(g)
-            try {
-                DatagramSocket().use { socket ->
-                    probe = socket
-                    socket.soTimeout = 5_000
-                    socket.send(DatagramPacket(data, data.size, InetSocketAddress(DNS_BIND, localDnsPort)))
-                    val reply = DatagramPacket(ByteArray(1500), 1500)
-                    socket.receive(reply)
-                    val b = reply.data
-                    if (reply.length >= 12 && b[0] == data[0] && b[1] == data[1] && b[2].toInt() and 0x80 != 0 && b[3].toInt() and 0x0f == 0) {
-                        logLine("dns test passed")
-                        return
-                    }
-                }
-            } catch (e: java.io.IOException) {
-                logLine("dns test: ${e.message}")
-            }
+    private fun startPdnsd(resolvers: List<String>) {
+        val dir = File(filesDir, "xray").apply { mkdirs() }
+        val cache = File(dir, "pdnsd_cache").apply { mkdirs() }
+        localDnsPort = freeUdpPort(DNS_PORT)
+        val servers = resolvers.distinct().joinToString("\n\n") { ip ->
+            "server {\n    ip = $ip;\n    port = 53;\n    timeout = 6;\n    uptest = none;\n    interval = 10m;\n    purge_cache = off;\n}"
         }
-        ensureCurrent(g)
-        throw IllegalStateException("The server does not carry DNS lookups. Try another server")
+        val conf = File(dir, "pdnsd.conf")
+        conf.writeText(
+            "global {\n    perm_cache = 2048;\n    cache_dir = \"${cache.absolutePath}\";\n    server_ip = $DNS_BIND;\n    server_port = $localDnsPort;\n" +
+                "    status_ctl = off;\n    query_method = tcp_only;\n    min_ttl = 15m;\n    max_ttl = 1w;\n    timeout = 10;\n    daemon = off;\n    tcp_server = on;\n    run_ipv4 = on;\n}\n\n$servers\n"
+        )
+        val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "pdnsd")
+        val proc = ProcessBuilder(bin.absolutePath, "--nodaemon", "--config-file", conf.absolutePath)
+            .directory(dir).redirectErrorStream(true).start()
+        pdnsd = ProcHandle(proc, "pdnsd").also { it.startLogPump { l -> logLine("dns: $l") } }
     }
 
-    private fun buildTun(dnsServer: String): ParcelFileDescriptor? {
+    private fun buildTun(): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("Monarch")
             .addDisallowedApplication(packageName)
             .addAddress(TUN_CLIENT, TUN_PREFIX)
             .addRoute("0.0.0.0", 0)
             .setMtu(TUN_MTU)
-        // Every port 53 packet is redirected to the local inbound; this address is only what apps see.
-        builder.addDnsServer(if (dnsServer.isBlank() || XrayConfigFactory.isDoh(dnsServer)) XrayConfigFactory.DEFAULT_DNS else dnsServer)
+        val dns = linkedSetOf<String>()
+        dns.addAll(FALLBACK_DNS)
+        dns.addAll(underlyingDns())
+        dns.forEach { runCatching { builder.addDnsServer(it) } }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { builder.setBlocking(false) }
             runCatching { builder.setMetered(false) }
@@ -428,8 +286,7 @@ class MonarchVpnService : VpnService() {
         return builder.establish()
     }
 
-    private fun startTun2Socks(g: Int, pfd: ParcelFileDescriptor) {
-        val epoch = engineEpoch
+    private fun startTun2Socks(pfd: ParcelFileDescriptor) {
         val dir = File(filesDir, "xray").apply { mkdirs() }
         val sock = File(dir, "vtun.sock").apply { delete() }
         val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "vtun2socks")
@@ -442,33 +299,35 @@ class MonarchVpnService : VpnService() {
         )
         val proc = ProcessBuilder(args).directory(dir).redirectErrorStream(true).start()
         vtun = ProcHandle(proc, "vtun2socks").also { it.startLogPump { l -> logLine("tun: $l") } }
-        waitForFile(g, sock, 4_000L)
-        sendFd(g, sock, pfd.fileDescriptor)
+        waitForFile(sock, 4_000L)
+        sendFd(sock, pfd.fileDescriptor)
         Thread({
             val exit = try { proc.waitFor() } catch (_: InterruptedException) { return@Thread }
-            onEngine {
-                if (epoch != engineEpoch) return@onEngine
-                logLine("vtun2socks exited: $exit")
-                dropped(g, "The tunnel stopped unexpectedly")
+            if (!stopping.get()) {
+                Log.w(TAG, "vtun2socks exited: $exit")
+                teardown()
+                setState("error", "The tunnel stopped unexpectedly")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }, "monarch-vtun").also { it.isDaemon = true; it.start() }
     }
 
-    private fun waitForFile(g: Int, file: File, timeoutMs: Long) {
+    private fun waitForFile(file: File, timeoutMs: Long) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            ensureCurrent(g)
+            if (stopping.get()) throw IllegalStateException("Cancelled")
             if (file.exists()) return
             Thread.sleep(80L)
         }
         throw IllegalStateException("The tunnel bridge did not start")
     }
 
-    private fun sendFd(g: Int, sock: File, fd: FileDescriptor) {
+    private fun sendFd(sock: File, fd: FileDescriptor) {
         val deadline = System.currentTimeMillis() + 4_000L
         var last: Throwable? = null
         while (System.currentTimeMillis() < deadline) {
-            ensureCurrent(g)
+            if (stopping.get()) throw IllegalStateException("Cancelled")
             try {
                 LocalSocket().use { s ->
                     s.connect(LocalSocketAddress(sock.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
@@ -492,30 +351,28 @@ class MonarchVpnService : VpnService() {
         return try { DatagramSocket(0).use { it.localPort } } catch (_: Throwable) { preferred }
     }
 
-    /** Stops the core and the bridge but keeps the TUN open. */
-    private fun stopEngine() {
-        engineEpoch++
-        health?.cancel(false)
-        health = null
+    private fun underlyingDns(): List<String> = try {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val net = cm.activeNetwork
+        if (net == null) emptyList() else cm.getLinkProperties(net)?.dnsServers.orEmpty()
+            .mapNotNull { it.hostAddress }.filter { it.isNotBlank() && !it.contains(':') }.distinct()
+    } catch (_: Throwable) { emptyList() }
+
+    @Synchronized
+    private fun teardown() {
+        stopping.set(true)
+        runCatching { worker?.interrupt() }
+        worker = null
         runCatching { core?.stop() }
         core = null
         runCatching { vtun?.destroy() }
         runCatching { vtun?.destroyForcibly() }
         vtun = null
-    }
-
-    private fun stopSession() {
-        retry?.cancel(false)
-        retry = null
-        stopEngine()
-        netCallback?.let { cb -> runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(cb) } }
-        netCallback = null
-        network = null
+        runCatching { pdnsd?.destroy() }
+        runCatching { pdnsd?.destroyForcibly() }
+        pdnsd = null
         runCatching { tun?.close() }
         tun = null
-        session = null
-        everConnected = false
-        attempts = 0
         connectedAt = 0L
     }
 

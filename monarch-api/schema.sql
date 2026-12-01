@@ -1,4 +1,4 @@
-create table if not exists users(id serial primary key,email text unique,tier text not null default 'standard',expires_at timestamptz not null default now(),device_hash text unique,banned boolean default false,created_at timestamptz default now());
+create table if not exists users(id serial primary key,email text unique not null,tier text not null default 'standard',expires_at timestamptz not null default now(),device_hash text unique,banned boolean default false,created_at timestamptz default now());
 create table if not exists otps(email text primary key,code text not null,expires_at timestamptz not null,attempts int default 0);
 create table if not exists files(id serial primary key,title text not null,description text default '',tier text not null default 'standard',price_cents int not null default 0,path text not null,size bigint default 0,mime text default 'application/octet-stream',created_at timestamptz default now());
 create table if not exists reactions(file_id int references files(id) on delete cascade,user_id int references users(id) on delete cascade,kind text not null,primary key(file_id,user_id,kind));
@@ -22,17 +22,3 @@ alter table users add column if not exists platform text default '';
 alter table users add column if not exists last_seen timestamptz;
 alter table users add column if not exists label text default '';
 alter table users add column if not exists cert text default '';
-
--- Device-only registration does not require an email address. Safe for existing databases.
-alter table users alter column email drop not null;
-alter table servers add column if not exists maintenance boolean not null default false;
-alter table servers add column if not exists health_status text default 'unknown';
-alter table servers add column if not exists health_checked_at timestamptz;
-alter table servers add column if not exists health_latency int;
-alter table servers add column if not exists health_reason text default '';
-alter table servers add column if not exists exit_country text default '';
-alter table servers add column if not exists first_online_at timestamptz;
-alter table servers add column if not exists source text not null default 'manual';
-alter table servers add column if not exists pxxl_project_id text;
--- false only for a new phone that must verify an email before its free trial starts
-alter table users add column if not exists trial_granted boolean not null default true;

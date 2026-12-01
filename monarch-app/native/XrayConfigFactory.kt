@@ -13,10 +13,6 @@ import org.json.JSONObject
  */
 object XrayConfigFactory {
     private const val LOCAL_SOCKS_PORT = 10808
-    const val DEFAULT_DNS = "1.1.1.1"
-    private const val DNS_TAG = "monarch-dns"
-    private const val DOH_TAG = "monarch-doh"
-    private const val DNS_OUT_TAG = "monarch-dns-out"
 
     data class Parsed(val label: String, val configJson: String)
 
@@ -32,159 +28,10 @@ object XrayConfigFactory {
             value.startsWith("vmess://", ignoreCase = true) -> fromVmess(value, requestedLabel)
             value.startsWith("trojan://", ignoreCase = true) -> fromTrojan(value, requestedLabel)
             value.startsWith("ss://", ignoreCase = true) -> fromShadowsocks(value, requestedLabel)
-            value.startsWith("socks://", ignoreCase = true) || value.startsWith("socks5://", ignoreCase = true) -> fromSocks(value, requestedLabel)
             else -> throw IllegalArgumentException(
-                "Monarch accepts full Xray JSON or normal vless://, vmess://, trojan://, ss:// and socks5:// links."
+                "Monarch accepts full Xray JSON or normal vless://, vmess://, trojan:// and ss:// links."
             )
         }
-    }
-
-    /** Apply user-selected transport overrides to the first proxy outbound only. */
-    fun applyOverrides(configJson: String, options: JSONObject): String {
-        val mode = options.optString("mode", "profile").lowercase()
-        // "Use server profile" must never be altered by values left over from another mode.
-        if (mode == "profile") return configJson
-        val portText = options.optString("port", "").trim()
-        val port = if (portText.isBlank()) 0 else portText.toIntOrNull()
-            ?: throw IllegalArgumentException("Custom port must be a number")
-        require(port == 0 || port in 1..65535) { "Custom port must be between 1 and 65535" }
-        require(mode in setOf("profile", "tcp", "ws", "tls", "grpc", "https")) { "Unsupported connection mode" }
-        val root = JSONObject(configJson)
-        val proxy = proxyOutbound(root)
-        val settings = proxy.optJSONObject("settings") ?: JSONObject()
-        val servers = settings.optJSONArray("vnext") ?: settings.optJSONArray("servers")
-        if (port > 0 && servers != null && servers.length() > 0) servers.optJSONObject(0)?.put("port", port)
-        val address = options.optString("address", "").trim()
-        if (address.isNotBlank()) {
-            require(address.length <= 253 && address.all { it.isLetterOrDigit() || it in ".-:" }) { "Server address must be a host name or IP address" }
-            val first = if (servers != null && servers.length() > 0) servers.optJSONObject(0) else null
-            requireNotNull(first) { "This config has no server address to replace" }.put("address", address)
-        }
-        val stream = proxy.optJSONObject("streamSettings") ?: JSONObject().also { proxy.put("streamSettings", it) }
-        when (mode) {
-            "tcp" -> stream.put("network", "tcp")
-            "ws" -> stream.put("network", "ws")
-            "grpc" -> stream.put("network", "grpc")
-            "tls" -> stream.put("security", "tls")
-            "https" -> { stream.put("network", "httpupgrade"); stream.put("security", "tls") }
-        }
-        val sni = options.optString("sni", "").trim()
-        val host = options.optString("host", "").trim()
-        val path = options.optString("path", "").trim()
-        if (sni.isNotBlank()) {
-            val tls = stream.optJSONObject("tlsSettings") ?: JSONObject().also { stream.put("tlsSettings", it) }
-            tls.put("serverName", sni)
-            if (stream.optString("security").isBlank() || stream.optString("security") == "none") stream.put("security", "tls")
-        }
-        val alpn = options.optString("alpn", "").split(',').map { it.trim() }.filter { it.isNotBlank() }
-        if (alpn.isNotEmpty()) {
-            require(alpn.all { it in setOf("h2", "http/1.1", "h3") }) { "ALPN can list h2, http/1.1 or h3" }
-            require(stream.optString("security") == "tls") { "ALPN needs a TLS connection" }
-            val tls = stream.optJSONObject("tlsSettings") ?: JSONObject().also { stream.put("tlsSettings", it) }
-            tls.put("alpn", JSONArray(alpn))
-        }
-        if (host.isNotBlank() || path.isNotBlank()) {
-            when (stream.optString("network")) {
-                "ws" -> {
-                    val ws = stream.optJSONObject("wsSettings") ?: JSONObject().also { stream.put("wsSettings", it) }
-                    if (host.isNotBlank()) ws.put("headers", JSONObject().put("Host", host))
-                    if (path.isNotBlank()) ws.put("path", if (path.startsWith("/")) path else "/$path")
-                }
-                "httpupgrade" -> {
-                    val hu = stream.optJSONObject("httpupgradeSettings") ?: JSONObject().also { stream.put("httpupgradeSettings", it) }
-                    if (host.isNotBlank()) hu.put("host", host)
-                    if (path.isNotBlank()) hu.put("path", if (path.startsWith("/")) path else "/$path")
-                }
-                else -> throw IllegalArgumentException("Host header and path overrides require WebSocket or HTTPS mode")
-            }
-        }
-        return root.toString()
-    }
-
-    /**
-     * Adds a local DNS inbound whose queries are forced through the proxy outbound, so lookups
-     * never leave the phone outside the tunnel. Applied to every config just before it starts.
-     */
-    fun withTunnelDns(configJson: String, port: Int, dnsServer: String): String {
-        val server = dnsServer.trim().ifBlank { DEFAULT_DNS }
-        val doh = isDoh(server)
-        require(doh || isIpv4(server)) { "DNS must be an IPv4 address such as 1.1.1.1, or an https:// DoH address" }
-        val root = JSONObject(configJson)
-        val proxy = proxyOutbound(root)
-        if (proxy.optString("tag").isBlank()) proxy.put("tag", "monarch-proxy")
-
-        val inbounds = JSONArray()
-        val old = root.optJSONArray("inbounds") ?: JSONArray()
-        for (i in 0 until old.length()) {
-            val inbound = old.optJSONObject(i) ?: continue
-            if (inbound.optString("tag") != DNS_TAG) inbounds.put(inbound)
-        }
-        inbounds.put(JSONObject()
-            .put("tag", DNS_TAG)
-            .put("listen", "127.0.0.1")
-            .put("port", port)
-            .put("protocol", "dokodemo-door")
-            .put("settings", JSONObject().put("address", if (doh) DEFAULT_DNS else server).put("port", 53).put("network", "tcp,udp")))
-        root.put("inbounds", inbounds)
-
-        val routing = root.optJSONObject("routing") ?: JSONObject().also { root.put("routing", it) }
-        val proxyTag = proxy.optString("tag")
-        fun rule(from: String, to: String) = JSONObject()
-            .put("type", "field")
-            .put("inboundTag", JSONArray().put(from))
-            .put("outboundTag", to)
-        val rules = JSONArray()
-        if (doh) {
-            // Lookups go to Xray's resolver, which asks the DoH server through the proxy.
-            root.put("dns", JSONObject().put("tag", DOH_TAG).put("queryStrategy", "UseIPv4").put("servers", JSONArray().put(server)))
-            root.optJSONArray("outbounds")!!.put(JSONObject().put("tag", DNS_OUT_TAG).put("protocol", "dns")
-                .put("settings", JSONObject().put("nonIPQuery", "drop")))
-            rules.put(rule(DNS_TAG, DNS_OUT_TAG)).put(rule(DOH_TAG, proxyTag))
-        } else {
-            rules.put(rule(DNS_TAG, proxyTag))
-        }
-        val existing = routing.optJSONArray("rules") ?: JSONArray()
-        for (i in 0 until existing.length()) existing.optJSONObject(i)?.let { rules.put(it) }
-        routing.put("rules", rules)
-        return root.toString()
-    }
-
-    /**
-     * Changing where a config connects, or turning certificate checks off, could send an account's
-     * credentials to someone else. Only configs the user added on this phone may do that.
-     */
-    fun restrictOverrides(options: JSONObject, ownConfig: Boolean): JSONObject {
-        if (ownConfig) return options
-        if (options.optString("address").isNotBlank()) options.put("address", "")
-        if (options.optString("verify") == "off") options.put("verify", "")
-        return options
-    }
-
-    /** verify: "" keeps the profile, "on" requires a valid certificate, "off" skips the check. */
-    fun applyTlsVerify(configJson: String, verify: String): String {
-        if (verify.isBlank()) return configJson
-        require(verify == "on" || verify == "off") { "Unknown certificate setting" }
-        val root = JSONObject(configJson)
-        val stream = proxyOutbound(root).optJSONObject("streamSettings")
-        if (stream == null || stream.optString("security") != "tls") return configJson
-        val tls = stream.optJSONObject("tlsSettings") ?: JSONObject().also { stream.put("tlsSettings", it) }
-        tls.put("allowInsecure", verify == "off")
-        return root.toString()
-    }
-
-    private val DOH_URL = Regex("https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?")
-    fun isDoh(value: String): Boolean = DOH_URL.matches(value.trim())
-
-    private fun proxyOutbound(root: JSONObject): JSONObject {
-        val outbounds = root.optJSONArray("outbounds") ?: throw IllegalArgumentException("No outbound found")
-        return (0 until outbounds.length()).map { outbounds.optJSONObject(it) }
-            .firstOrNull { it != null && it.optString("tag") != "direct" && it.optString("protocol") !in setOf("freedom", "blackhole", "dns") }
-            ?: throw IllegalArgumentException("No proxy outbound found")
-    }
-
-    private fun isIpv4(value: String): Boolean {
-        val parts = value.split('.')
-        return parts.size == 4 && parts.all { p -> p.length in 1..3 && p.all { it in '0'..'9' } && p.toInt() <= 255 }
     }
 
     private fun normalizeRawJson(raw: String): String {
@@ -361,31 +208,6 @@ object XrayConfigFactory {
             )))
             .put("streamSettings", JSONObject().put("network", "tcp").put("security", "none"))
 
-        return buildResult(label, outbound)
-    }
-
-    /** socks5://user:password@host:port#label (sign-in optional). */
-    private fun fromSocks(link: String, requestedLabel: String): Parsed {
-        val uri = Uri.parse(link)
-        val host = uri.host?.trim().orEmpty()
-        val port = uri.port
-        require(host.isNotBlank()) { "SOCKS5 link has no server host." }
-        require(port in 1..65535) { "SOCKS5 link has no valid port." }
-        val server = JSONObject().put("address", host).put("port", port)
-        val auth = uri.encodedUserInfo.orEmpty()
-        if (auth.isNotBlank()) {
-            require(auth.contains(':')) { "SOCKS5 sign-in must be written as user:password." }
-            server.put("users", JSONArray().put(JSONObject()
-                .put("user", Uri.decode(auth.substringBefore(':')))
-                .put("pass", Uri.decode(auth.substringAfter(':')))
-                .put("level", 8)))
-        }
-        val label = requestedLabel.trim().ifBlank { uri.fragment?.let(Uri::decode).orEmpty().trim().ifBlank { "SOCKS5 server" } }
-        val outbound = JSONObject()
-            .put("tag", "proxy")
-            .put("protocol", "socks")
-            .put("settings", JSONObject().put("servers", JSONArray().put(server)))
-            .put("streamSettings", JSONObject().put("network", "tcp").put("security", "none"))
         return buildResult(label, outbound)
     }
 

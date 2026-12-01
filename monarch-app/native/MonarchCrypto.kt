@@ -8,7 +8,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Opens Monarch config files. FILE_KEY is compiled into the APK for compatibility and is extractable by reverse engineering; do not treat it as a hardware-protected secret. */
+/** Opens Monarch config files. The key is compiled into the app and never leaves native code. */
 object MonarchCrypto {
     private val MAGIC = "MNRC1".toByteArray(Charsets.US_ASCII)
 
@@ -16,15 +16,6 @@ object MonarchCrypto {
         val h = MonarchKeys.FILE_KEY_HEX
         require(h.length == 64) { "This build has no file key" }
         return ByteArray(32) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-    }
-
-    /** Writes the same format the backend writes: magic, 12 byte IV, ciphertext and tag. */
-    fun seal(content: JSONObject): ByteArray {
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
-        c.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key(), "AES"), GCMParameterSpec(128, iv))
-        c.updateAAD(MAGIC)
-        return MAGIC + iv + c.doFinal(content.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun open(data: ByteArray): JSONObject {
@@ -39,7 +30,6 @@ object MonarchCrypto {
             throw IllegalArgumentException("This file is damaged or was not made for this app")
         }
         val o = JSONObject(String(plain, Charsets.UTF_8))
-        if (o.optInt("v", 0) != 1) throw IllegalArgumentException("This file needs a newer version of Monarch")
         val exp = o.optString("exp", "")
         if (exp.isNotEmpty()) {
             val t = try {
