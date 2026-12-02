@@ -38,11 +38,14 @@ const store={get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{re
 const P=Object.assign({reconnect:true,updates:true,alerts:true,optimizer:true,network:null,server:null},store.get('mp',{}));
 const savePrefs=()=>store.set('mp',P);
 const log=m=>store.set('ml',[{t:Date.now(),m},...store.get('ml',[])].slice(0,100));
-const tk=localStorage.getItem('mt');const S={vpn:{state:'idle',message:'',uptimeMs:0,label:''},loadErr:null,token:tk&&tk.length>30?tk:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
+const S={vpn:{state:'idle',message:'',uptimeMs:0,label:''},loadErr:null,token:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
 const saveCache=()=>store.set('mc',{me:S.me,files:S.files,news:S.news,plans:S.plans,tickets:S.tickets,info:S.info,srv:S.srv});
 const isActive=()=>!!(S.me&&new Date(S.me.expires_at)>new Date());
 {const c=store.get('mc',null);if(S.token&&c&&c.me)Object.assign(S,{me:c.me,files:c.files||[],news:c.news||[],plans:c.plans||[],tickets:c.tickets||[],info:c.info||{},srv:c.srv||S.srv})}
 S.imports=store.get('mi',[]);
+S.custom=store.get('mc2',[]);
+S.setupMode='direct';
+S.setupProto='vless';
 const RK={standard:1,premium:2,diamond:3};
 const canTier=t=>isActive()&&(RK[S.me.tier]||0)>=(RK[t||'standard']||1);
 const expired=i=>!!(i.exp&&new Date(i.exp)<new Date());
@@ -70,10 +73,21 @@ async function api(p,o={}){
   if(j===null||typeof j!=='object')throw new Error('The server gave an unexpected reply. Try again');
   if(r.status===401&&S.token&&p.indexOf('/auth/')<0)out(true);
   if(!r.ok)throw new Error(j.error||'Request failed');return j}
+
+/* Token storage: prefer the native Keystore-backed store (secureSet/secureGet), which keeps the
+   JWT unreadable outside this exact app on this exact device. Falls back to localStorage when the
+   native plugin isn't present (web preview) so nothing breaks there. */
+async function tokenSave(t){try{const V=PL('MonarchVpn');if(V){await V.secureSet({key:'mt',value:t});localStorage.removeItem('mt');return}}catch{}localStorage.setItem('mt',t)}
+async function tokenLoad(){try{const V=PL('MonarchVpn');if(V){const r=await V.secureGet({key:'mt'});if(r&&r.value)return r.value}}catch{}return localStorage.getItem('mt')||''}
+async function tokenClear(){try{const V=PL('MonarchVpn');if(V)await V.secureClear({key:'mt'})}catch{}localStorage.removeItem('mt')}
+
 async function envInfo(){const V=PL('MonarchVpn');try{if(V)return await V.env()}catch{}return{userId:0,cert:'',emulator:false}}
 async function device(){
   const D=PL('Device'),env=await envInfo();
-  try{if(D){const[a,b]=await Promise.all([D.getId(),D.getInfo()]);return{id:a.identifier||a.uuid,model:b.model,manufacturer:b.manufacturer,osVersion:b.osVersion,platform:b.platform,appVersion:VER.name,cert:env.cert||'',userId:env.userId,emulator:!!env.emulator}}}catch{}
+  // Prefer Settings.Secure.ANDROID_ID (survives uninstall/reinstall of this app on this device)
+  // over the Capacitor Device plugin's own generated UUID (stored in app-private storage, wiped
+  // on uninstall -- this was the exact cause of the earlier "forgets the phone on reinstall" bug).
+  try{if(D){const[a,b]=await Promise.all([D.getId(),D.getInfo()]);const id=(env.androidId&&env.androidId.length>4)?env.androidId:(a.identifier||a.uuid);return{id,model:b.model,manufacturer:b.manufacturer,osVersion:b.osVersion,platform:b.platform,appVersion:VER.name,cert:env.cert||'',userId:env.userId,emulator:!!env.emulator}}}catch{}
   let id=localStorage.getItem('mdev');if(!id){id=crypto.randomUUID();localStorage.setItem('mdev',id)}return{id,model:'web',manufacturer:'web',osVersion:'',platform:'web',appVersion:VER.name,cert:'',userId:0,emulator:false}}
 
 /* ---------- data ---------- */
@@ -94,13 +108,36 @@ function alerts(){if(alerted||!P.alerts||!S.me)return;const ms=new Date(S.me.exp
   if(ms<=0){toast('Your membership has ended. Choose a plan in Account');alerted=true}
   else if(ms<864e5){toast('Your membership ends in under 24 hours');alerted=true}}
 function out(silent){try{const V=PL('MonarchVpn');if(V)V.disconnect()}catch{}
-  localStorage.removeItem('mc');localStorage.removeItem('mt');S.token='';S.me=null;S.offline=false;alerted=false;S.loadErr=null;if(silent){render();register()}else render()}
+  localStorage.removeItem('mc');tokenClear();S.token='';S.me=null;S.offline=false;alerted=false;S.loadErr=null;if(silent){render();register()}else render()}
 const row=(icon,t,sub,right,attr='')=>`<div class="rw ${attr?'link':''}" ${attr}><span class="ri">${ic(icon,20)}</span><div class="rt"><b>${t}</b><span class="mut sm">${sub||''}</span></div>${right||''}</div>`;
 const tgl=k=>`<button class="tgl ${P[k]?'on':''}" data-a="tg" data-k="${k}" aria-label="Toggle"><i></i></button>`;
 const nav=(icon,t,sub,s)=>row(icon,t,sub,ic('chev',18),`data-a="sub" data-s="${s}"`);
 const subTop=(t,back='')=>`<div class="top"><button class="ib" data-a="sub" data-s="${back}" aria-label="Back">${ic('back',20)}</button><span class="wm">${t}</span></div>`;
 const welcome=()=>`<div class="veil"><div class="welcome"><div class="mark">${logo(78)}</div><h2>Welcome to Monarch</h2><p class="free">Your first 3 days are free</p><p class="mut">Step inside and enjoy a full Standard membership, on us. Every library, every lane, every privilege. Taste the luxury, then decide.</p><p class="mut sm">Monarch recognises your phone, its model and Android version, to run your free trial and membership.</p><button class="btn primary" data-a="wel">Enter Monarch</button><p class="foot" style="margin:6px 0 0">Creators: KanAIRY x sir yawti</p></div></div>`;
 const top=()=>`<div class="top">${logo(30)}<span class="wm">Monarch</span></div>`;
+
+/* Real bundled SVG flags (not emoji), work fully offline. Simple but structurally correct
+   colors/layout for each country. Unknown country strings get a safe neutral globe icon --
+   never a guessed/wrong flag. */
+const FLAGS={
+'united states':'<svg viewBox="0 0 24 16"><rect width="24" height="16" fill="#B22234"/><g fill="#fff">'+[1,3,5,7,9,11,13].map(y=>`<rect y="${y}" width="24" height="1.23" fill="${y%2?'#fff':'#B22234'}"/>`).join('')+'<rect width="10" height="8.6" fill="#3C3B6E"/></g></svg>',
+'usa':'@united states',
+'united kingdom':'<svg viewBox="0 0 24 16"><rect width="24" height="16" fill="#00247D"/><path d="M0 0L24 16M24 0L0 16" stroke="#fff" stroke-width="3"/><path d="M0 0L24 16M24 0L0 16" stroke="#CF142B" stroke-width="1.4"/><path d="M12 0V16M0 8H24" stroke="#fff" stroke-width="4.6"/><path d="M12 0V16M0 8H24" stroke="#CF142B" stroke-width="2.6"/></svg>',
+'uk':'@united kingdom',
+'germany':'<svg viewBox="0 0 24 16"><rect width="24" height="5.33" fill="#000"/><rect y="5.33" width="24" height="5.33" fill="#DD0000"/><rect y="10.66" width="24" height="5.34" fill="#FFCE00"/></svg>',
+'netherlands':'<svg viewBox="0 0 24 16"><rect width="24" height="5.33" fill="#AE1C28"/><rect y="5.33" width="24" height="5.33" fill="#fff"/><rect y="10.66" width="24" height="5.34" fill="#21468B"/></svg>',
+'france':'<svg viewBox="0 0 24 16"><rect width="8" height="16" fill="#0055A4"/><rect x="8" width="8" height="16" fill="#fff"/><rect x="16" width="8" height="16" fill="#EF4135"/></svg>',
+'canada':'<svg viewBox="0 0 24 16"><rect width="24" height="16" fill="#fff"/><rect width="6" height="16" fill="#FF0000"/><rect x="18" width="6" height="16" fill="#FF0000"/><path d="M12 3l1.3 2.6 2.7-.5-1.1 2.5 2.1 1.7-2.7.4.1 2.3-2.4-1.3-2.4 1.3.1-2.3-2.7-.4 2.1-1.7-1.1-2.5 2.7.5z" fill="#FF0000"/></svg>',
+'singapore':'<svg viewBox="0 0 24 16"><rect width="24" height="8" fill="#ED2939"/><rect y="8" width="24" height="8" fill="#fff"/><circle cx="6" cy="4" r="2.6" fill="#fff"/><circle cx="7.1" cy="4" r="2.2" fill="#ED2939"/></svg>',
+'south africa':'<svg viewBox="0 0 24 16"><rect width="24" height="16" fill="#fff"/><rect width="24" height="5.33" fill="#002395"/><rect y="10.66" width="24" height="5.34" fill="#DE3831"/><path d="M0 5.33L10 8L0 10.66Z" fill="#007A4D"/><path d="M0 5.33L10 8L0 10.66Z" fill="none" stroke="#FFB612" stroke-width="1"/></svg>',
+};
+function flagSvg(country){
+  const k=String(country||'').trim().toLowerCase();if(!k)return ic('globe',20);
+  let v=FLAGS[k];if(v&&v.startsWith('@'))v=FLAGS[v.slice(1)];
+  if(!v)return ic('globe',20);
+  return v.replace('<svg ','<svg class="flag" ');
+}
+
 const fmtUp=ms=>{const t=Math.floor((ms||0)/1000);return[Math.floor(t/3600),Math.floor(t%3600/60),t%60].map(n=>String(n).padStart(2,'0')).join(':')};
 function vpnHero(sv){const v=S.vpn,st=v.state,on=st==='connected',busy=st==='starting';
   const word=on?'Disconnect':busy?'Connecting':'Connect';
@@ -116,12 +153,20 @@ function fileCard(f){
   const cta=f.can?`<button class="btn sm" data-a="dl" data-id="${f.id}">${ic('download',16)} Download</button>`:f.price_cents>0?`<button class="btn sm" data-a="buy" data-id="${f.id}">${ic('market',16)} Buy for ${money(f.price_cents)}</button>`:`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} ${cap(f.tier)} members only</button>`;
   return `<div class="card"><div class="row"><h3>${esc(f.title)}</h3><span class="tag">${esc(f.tier)}</span></div>${f.description?`<p class="mut sm">${esc(f.description)}</p>`:''}<div class="row"><span class="mut sm">${size(f.size)}</span><div class="reacts">${R}</div></div>${cta}</div>`}
 const files=l=>l.length?l.map(fileCard).join(''):'<div class="empty">Nothing here yet. New drops appear as soon as they are released.</div>';
+/* Real status only: s.online is true/false from an actual TCP check, or null if never checked yet.
+   When the phone itself has no connection, S.offline is set and we clearly label the dot as cached. */
+function statusDot(s){
+  const stale=!!S.offline;
+  if(s.online===null||s.online===undefined)return `<span class="dot wait" title="Not checked yet"></span><span class="mut sm">${stale?'Cached':'Checking'}</span>`;
+  const cls=s.online?'up':'down',label=s.online?'Online':'Offline';
+  return `<span class="dot ${cls}"></span><span class="mut sm">${label}${stale?' (cached)':''}</span>`;
+}
 function srvCard(s){const sel=P.server===s.id,loc=[s.city,s.country].filter(Boolean).join(', ');
-  return `<div class="card srv ${sel?'sel':''}"><div class="row"><div><h3>${esc(s.name)}</h3><span class="mut sm">${esc(loc)}${loc?' - ':''}${esc(s.protocol)}</span></div><span class="tag">${esc(s.package_id)}</span></div>${s.locked?`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} Upgrade to unlock</button>`:`<div class="btns"><button class="btn sm ${sel?'primary':''}" data-a="pick" data-id="${esc(s.id)}">${sel?ic('check',16)+' Selected':'Select'}</button><button class="btn sm" data-a="vpnto" data-id="${esc(s.id)}">${ic('bolt',16)} Connect</button></div>`}</div>`}
+  return `<div class="card srv ${sel?'sel':''}"><div class="row"><div class="row" style="gap:8px">${flagSvg(s.country)}<div><h3>${esc(s.name)}</h3><span class="mut sm">${esc(loc)}${loc?' - ':''}${esc(s.protocol)}</span></div></div><span class="tag">${esc(s.package_id)}</span></div><div class="row">${statusDot(s)}</div>${s.locked?`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} Upgrade to unlock</button>`:`<div class="btns"><button class="btn sm ${sel?'primary':''}" data-a="pick" data-id="${esc(s.id)}">${sel?ic('check',16)+' Selected':'Select'}</button><button class="btn sm" data-a="vpnto" data-id="${esc(s.id)}">${ic('bolt',16)} Connect</button></div>`}</div>`}
 
 const TAB={
 home(){const sv=curSv();
-  return `${top()}<div class="scr">${offB()}${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}${memCard()}
+  return `${top()}<div class="scr">${offB()}${S.info.maintenance?`<div class="banner">${esc(S.info.maintenance)}</div>`:''}${vpnHero(sv)}<div class="card"><button class="rw link" data-a="sub" data-s="vpnsetup" style="width:100%;border:0;background:none;padding:0;text-align:left"><span class="ri">${ic('gear',18)}</span><div class="rt"><b>VPN Setup</b><span class="mut sm">Build a direct, TCP camouflage, custom host, SNI or HTTPS connection</span></div>${ic('chev',18)}</button></div>${memCard()}
   ${S.news.length?'<h2 class="sec">Announcements</h2>'+S.news.slice(0,3).map(n=>`<div class="card"><h3>${esc(n.title)}</h3><p class="mut">${esc(n.body)}</p></div>`).join(''):''}
   <h2 class="sec">Latest drops</h2>${files(S.files.slice(0,5))}</div>`},
 library(){const l=S.files.filter(f=>S.filter==='all'||f.tier===S.filter);
@@ -131,6 +176,7 @@ servers(){const nets=S.srv.networks,l=S.srv.servers.filter(s=>!P.network||s.netw
   return `${top()}<div class="scr">${offB()}${S.srv.note?`<div class="banner">${esc(S.srv.note)}</div>`:''}
   ${nets.length?`<div class="chips"><button class="chip ${!P.network?'on':''}" data-a="net" data-id="">All networks</button>${nets.map(n=>`<button class="chip ${P.network===n.id?'on':''}" data-a="net" data-id="${esc(n.id)}">${esc(n.name)}</button>`).join('')}</div>`:''}
   <div class="btns"><button class="btn primary" data-a="auto">${ic('bolt',18)} Auto select</button><button class="btn" data-a="refresh">${ic('refresh',18)} Refresh</button></div>
+  <button class="btn" data-a="sub" data-s="vpnsetup">${ic('gear',18)} VPN Setup</button>
   <label class="btn" style="cursor:pointer">${ic('lock',18)} Import file<input type="file" id="impf" hidden></label>
   ${l.length?l.map(srvCard).join(''):'<div class="empty">No servers are published for this network yet.</div>'}${S.imports.length?'<h2 class="sec">Imported files</h2>'+S.imports.map(impCard).join(''):''}</div>`},
 account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${row('user','This device','Member #'+S.me.id+'. Your trial and membership are linked to this phone')}${nav('gear','Settings','Reconnect, updates, network and diagnostics','settings')}</div>
@@ -140,6 +186,7 @@ account(){return `${top()}<div class="scr">${memCard()}<div class="card list">${
   </div>`}};
 const SUB={
 analytics(){const on=S.vpn.state==='connected';return `${subTop('Analytics')}<div class="scr"><p class="mut sm" style="padding:0 4px">${on?'Live data from your Monarch connection.':'Connect to see live traffic. Your history stays on this phone.'}</p><div id="anlive" style="display:grid;gap:14px">${liveHtml()}</div></div>`},
+vpnsetup(){return `${subTop('VPN Setup')}<div class="scr">${setupForm()}${S.custom.length?'<h2 class="sec">My setups</h2>'+S.custom.map(customCard).join(''):''}</div>`},
 plans(){return `${subTop('Membership')}<div class="scr">${memCard(false)}${plansBlock()}</div>`},
 settings(){return `${subTop('Settings')}<div class="scr"><div class="card list">
   ${row('refresh','Auto reconnect','Keep your last server and re-pick the best one if it goes offline',tgl('reconnect'))}
@@ -198,6 +245,87 @@ function liveHtml(){const on=S.vpn.state==='connected',T=usageTotals(),pk=Math.m
 function anUpdate(){const e=document.getElementById('anlive');if(e)e.innerHTML=liveHtml()}
 function impCard(i){const ex=expired(i),ok=canTier(i.tier),loc=[i.city,i.country].filter(Boolean).join(', ');
   return `<div class="card srv ${P.server===i.id?'sel':''}"><div class="row"><div><h3>${esc(i.name)}</h3><span class="mut sm">${esc(loc)}${loc?' - ':''}${esc(i.protocol)}</span></div><span class="tag">${esc(i.tier||'standard')}</span></div>${i.note?`<p class="mut sm">${esc(i.note)}</p>`:''}<div class="tags">${ex?'<span class="tag bad">Expired</span>':i.exp?`<span class="tag dim">Until ${new Date(i.exp).toLocaleDateString()}</span>`:''}<span class="tag dim">Encrypted</span></div><div class="btns">${ex?'':ok?`<button class="btn sm primary" data-a="impgo" data-id="${esc(i.id)}">${ic('bolt',16)} Connect</button>`:`<button class="btn sm" data-a="tab" data-t="account">${ic('lock',16)} Upgrade to use</button>`}<button class="btn sm" style="flex:0 0 46px;padding:10px 0" data-a="impdel" data-id="${esc(i.id)}" aria-label="Remove">${ic('trash',16)}</button></div></div>`}
+
+/* Builds a real Xray config client-side, in the exact formats the engine actually parses:
+   query-param links for vless/trojan/ss, base64 JSON for vmess. Nothing here is simulated --
+   every field maps to a real XrayConfigFactory.kt field, confirmed against that file. */
+const SETUP_MODES = [
+  ['direct','Direct Connection','Plain TCP, no disguise. Fastest, least likely to pass deep inspection.'],
+  ['tcp-camo','Custom Payload (TCP)','Disguises the TCP stream to look like a plain HTTP request.'],
+  ['host','Custom Host Header (HTTP)','WebSocket transport with your own Host header.'],
+  ['sni','Custom SNI (TLS)','TLS with your own SNI value, for domain fronting setups.'],
+  ['https','HTTPS','Standard TLS on port 443, the most firewall-friendly default.'],
+];
+function modeDefaults(mode){
+  if(mode==='direct')return{network:'tcp',security:'none',headerType:''};
+  if(mode==='tcp-camo')return{network:'tcp',security:'none',headerType:'http'};
+  if(mode==='host')return{network:'ws',security:'none',headerType:''};
+  if(mode==='sni')return{network:'tcp',security:'tls',headerType:''};
+  if(mode==='https')return{network:'tcp',security:'tls',headerType:''};
+  return{network:'tcp',security:'none',headerType:''};
+}
+function buildConfig(f){
+  const d=modeDefaults(f.mode),proto=f.proto;
+  const addr=String(f.address||'').trim(),port=String(f.port||'').trim();
+  if(!addr)throw new Error('Enter a server address');
+  if(!port||!/^\d+$/.test(port)||+port<1||+port>65535)throw new Error('Enter a valid port (1-65535)');
+  if(proto==='vmess'){
+    if(!f.id)throw new Error('Enter a UUID');
+    const o={v:'2',ps:f.label||'Monarch setup',add:addr,port:port,id:f.id,aid:'0',net:d.network,
+      type:d.headerType||'none',host:f.host||'',path:f.path||'/',tls:d.security==='tls'?'tls':'',
+      sni:f.sni||'',scy:'auto'};
+    return btoa(unescape(encodeURIComponent(JSON.stringify(o))));
+  }
+  const params=new URLSearchParams();
+  params.set('type',d.network);
+  params.set('security',d.security);
+  if(d.security==='tls'){
+    if(f.sni)params.set('sni',f.sni);
+    if(f.allowInsecure)params.set('allowInsecure','1');
+  }
+  if(d.network==='ws'&&f.host)params.set('host',f.host);
+  if(f.path)params.set('path',f.path);
+  if(d.headerType)params.set('headerType',d.headerType);
+  const frag=encodeURIComponent(f.label||'Monarch setup');
+  if(proto==='ss'){
+    if(!f.password)throw new Error('Enter a password');
+    const token=btoa(unescape(encodeURIComponent(`${f.ssMethod||'aes-256-gcm'}:${f.password}`))).replace(/=+$/,'');
+    return `ss://${token}@${addr}:${port}#${frag}`;
+  }
+  if(proto==='trojan'){
+    if(!f.password)throw new Error('Enter a password');
+    return `trojan://${encodeURIComponent(f.password)}@${addr}:${port}?${params.toString()}#${frag}`;
+  }
+  if(!f.id)throw new Error('Enter a UUID');
+  return `vless://${encodeURIComponent(f.id)}@${addr}:${port}?${params.toString()}#${frag}`;
+}
+function setupForm(){
+  const m=S.setupMode,p=S.setupProto,needsId=p==='vless'||p==='vmess',needsPw=p==='trojan'||p==='ss';
+  return `<div class="card"><div class="chips">${SETUP_MODES.map(([k,l])=>`<button class="chip ${m===k?'on':''}" data-a="setmode" data-id="${k}">${esc(l)}</button>`).join('')}</div>
+  <p class="mut sm">${esc((SETUP_MODES.find(x=>x[0]===m)||[,,''])[2])}</p>
+  <label class="fl">Protocol<select id="su_proto">${['vless','vmess','trojan','ss'].map(x=>`<option value="${x}" ${p===x?'selected':''}>${x.toUpperCase()}</option>`).join('')}</select></label>
+  <input id="su_label" placeholder="Name (optional)">
+  <div class="btns"><input id="su_addr" placeholder="Server address" style="flex:2"><input id="su_port" placeholder="Port" inputmode="numeric" style="flex:1"></div>
+  ${needsId?'<input id="su_id" placeholder="UUID">':''}
+  ${needsPw?'<input id="su_pw" placeholder="Password">':''}
+  ${m==='host'?'<input id="su_host" placeholder="Host header">':''}
+  ${(m==='sni'||m==='https')?'<input id="su_sni" placeholder="SNI (server name)">':''}
+  ${m!=='direct'&&m!=='tcp-camo'?'<input id="su_path" placeholder="Path (optional, default /)">':''}
+  ${m==='sni'?`<div class="rw" style="padding:6px 0">${tgl('su_insecure')}<div class="rt"><b>Allow self-signed certificate</b></div></div>`:''}
+  <div class="btns"><button class="btn primary" data-a="su_connect">${ic('bolt',16)} Build and connect</button><button class="btn" data-a="su_save">${ic('plus',16)} Save</button></div></div>`
+}
+function readSetupForm(){
+  return{mode:S.setupMode,proto:document.getElementById('su_proto').value,
+    label:document.getElementById('su_label').value,
+    address:document.getElementById('su_addr').value,port:document.getElementById('su_port').value,
+    id:(document.getElementById('su_id')||{}).value,password:(document.getElementById('su_pw')||{}).value,
+    host:(document.getElementById('su_host')||{}).value,sni:(document.getElementById('su_sni')||{}).value,
+    path:(document.getElementById('su_path')||{}).value,allowInsecure:P.su_insecure||false}
+}
+function customCard(c){
+  return `<div class="card srv ${P.server===c.id?'sel':''}"><div class="row"><div><h3>${esc(c.name)}</h3><span class="mut sm">${esc(c.mode)} - ${esc(c.proto.toUpperCase())}</span></div><span class="tag dim">My setup</span></div><div class="btns"><button class="btn sm primary" data-a="customgo" data-id="${esc(c.id)}">${ic('bolt',16)} Connect</button><button class="btn sm" style="flex:0 0 46px;padding:10px 0" data-a="customdel" data-id="${esc(c.id)}" aria-label="Remove">${ic('trash',16)}</button></div></div>`
+}
+
 async function importFile(f){
   const V=PL('MonarchVpn');if(!V)throw new Error('Importing works in the installed Monarch app');if(!f)return;if(f.size>300000)throw new Error('This file is too large');
   const u=new Uint8Array(await f.arrayBuffer());let bin='';for(let k=0;k<u.length;k++)bin+=String.fromCharCode(u[k]);
@@ -227,13 +355,29 @@ setInterval(async()=>{if(S.vpn.state!=='connected'||!S.token)return;try{S.me=awa
 async function register(){
   try{const d=await device();if(d.emulator)throw new Error('Monarch cannot run on an emulator');if(d.userId!==0)throw new Error('Monarch cannot run in a cloned app or a second space. Use your main profile');const r=await api('/api/auth/device',{method:'POST',body:{device:d}});
     if(!r.token||!r.user)throw new Error('Could not register this device');
-    S.token=r.token;localStorage.setItem('mt',r.token);S.me=r.user;S.loadErr=null;log('Device registered');render();load()}
+    S.token=r.token;await tokenSave(r.token);S.me=r.user;S.loadErr=null;log('Device registered');render();load()}
   catch(e){S.loadErr=e.message+((!S.token&&String(e.message).startsWith('Cannot reach'))?'. The first launch needs internet to start your free trial':'');render()}}
 const A={
  wel(){const v=document.querySelector('.veil');if(v)v.classList.add('leave');setTimeout(()=>{localStorage.setItem('mw','1');render()},700)},
  retry(){S.loadErr=null;render();S.token?load():register()},
  tab(d){S.tab=d.t;S.sub=null;S.animate=true;render()},
  sub(d){S.sub=d.s||null;S.animate=true;if(d.s==='diagnostics')diag();else if(d.s==='update')chkupd();else render()},
+setmode(d){S.setupMode=d.id;render()},
+ async su_connect(){let cfg,f;try{f=readSetupForm();cfg=buildConfig(f)}catch(e){toast(e.message);return}
+   const B=PL('MonarchVpn');if(!B){toast('Connecting works in the installed Monarch app');return}
+   if(!isActive()){toast('Your membership has ended. Choose a plan in Account');return}
+   S.vpn={state:'starting',message:'Starting',uptimeMs:0,label:f.label||'My setup'};render();
+   try{await B.connect({config:cfg,label:f.label||'My setup'});log('Connecting with a custom setup')}
+   catch(e){S.vpn={state:'error',message:e.message||'Could not connect',uptimeMs:0,label:''};render()}},
+ su_save(){let cfg,f;try{f=readSetupForm();cfg=buildConfig(f)}catch(e){toast(e.message);return}
+   const c={id:'c'+Date.now(),name:f.label||(f.proto.toUpperCase()+' '+f.address),mode:f.mode,proto:f.proto,config:cfg};
+   S.custom=[c,...S.custom].slice(0,20);store.set('mc2',S.custom);toast('Saved');render()},
+ customgo(d){const c=S.custom.find(x=>x.id===d.id);if(!c)return;
+   const B=PL('MonarchVpn');if(!B){toast('Connecting works in the installed Monarch app');return}
+   if(!isActive()){toast('Your membership has ended. Choose a plan in Account');return}
+   P.server=c.id;savePrefs();S.vpn={state:'starting',message:'Starting',uptimeMs:0,label:c.name};render();
+   B.connect({config:c.config,label:c.name}).then(()=>log('Connecting to '+c.name)).catch(e=>{S.vpn={state:'error',message:e.message||'Could not connect',uptimeMs:0,label:''};render()})},
+ customdel(d){S.custom=S.custom.filter(x=>x.id!==d.id);store.set('mc2',S.custom);if(P.server===d.id){P.server=null;savePrefs()}toast('Removed');render()},
  tg(d){P[d.k]=!P[d.k];savePrefs();if(d.k==='optimizer'&&P.server)autoPick();render()},
  net(d){P.network=d.id||null;const ok=S.srv.servers.find(s=>s.id===P.server&&!s.locked&&(!P.network||s.network_id===P.network));if(!ok)autoPick();savePrefs();log('Network set to '+(d.id||'all'));if(d.back)S.sub='settings';render()},
  pick(d){P.server=d.id;savePrefs();log('Selected server '+d.id);render()},
@@ -256,5 +400,5 @@ document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]')
 document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');S.plans=await api('/api/plans');saveCache();if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
 window.addEventListener('online',()=>{S.token?load():register()});
-render();guardEnv().then(()=>{if(!S.blocked){if(S.token)load();else register()}});pollVpn();
+tokenLoad().then(t=>{if(t&&t.length>30)S.token=t;render();guardEnv().then(()=>{if(!S.blocked){if(S.token)load();else register()}})});pollVpn();
 })();

@@ -22,3 +22,5 @@ alter table users add column if not exists platform text default '';
 alter table users add column if not exists last_seen timestamptz;
 alter table users add column if not exists label text default '';
 alter table users add column if not exists cert text default '';
+alter table servers add column if not exists online boolean default null;
+alter table servers add column if not exists checked_at timestamptz;

@@ -30,6 +30,10 @@ def app_gradle(s):
     s = s.replace('defaultConfig {', "defaultConfig {\n        ndk { abiFilters 'arm64-v8a' }", 1)
     return s
 edit(app / 'build.gradle', app_gradle)
+def add_dep(s):
+    if 'security-crypto' in s: return s
+    return s.replace('dependencies {', "dependencies {\n    implementation 'androidx.security:security-crypto:1.1.0-alpha06'", 1)
+edit(app / 'build.gradle', add_dep)
 vg = root / 'variables.gradle'
 if vg.exists(): edit(vg, lambda s: re.sub(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 24', s))
 

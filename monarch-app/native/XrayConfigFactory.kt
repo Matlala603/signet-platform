@@ -94,6 +94,7 @@ object XrayConfigFactory {
                 path = path,
                 alpn = alpn,
                 serviceName = serviceName,
+                tcpHeaderType = headerType,
             ))
 
         return buildResult(label, outbound)
@@ -123,6 +124,7 @@ object XrayConfigFactory {
         val label = requestedLabel.trim().ifBlank {
             firstNonBlank(json.optString("ps"), "Local VMess Test")
         }
+        val headerType = json.optString("type")
         val alterId = json.optString("aid").toIntOrNull() ?: json.optInt("aid", 0)
         val cipher = firstNonBlank(json.optString("scy"), json.optString("security"), "auto")
 
@@ -151,6 +153,7 @@ object XrayConfigFactory {
                 path = path,
                 alpn = alpn,
                 serviceName = serviceName,
+                tcpHeaderType = headerType,
             ))
 
         return buildResult(label, outbound)
@@ -261,6 +264,7 @@ object XrayConfigFactory {
                 path = path,
                 alpn = alpn,
                 serviceName = serviceName,
+                tcpHeaderType = headerType,
             ))
 
         return buildResult(label, outbound)
@@ -276,6 +280,7 @@ object XrayConfigFactory {
         path: String,
         alpn: String,
         serviceName: String,
+        tcpHeaderType: String = "",
     ): JSONObject {
         require(network in setOf("tcp", "ws", "grpc")) {
             "The Monarch quick importer supports tcp, ws and grpc. Paste full Xray JSON for '$network'."
@@ -298,7 +303,28 @@ object XrayConfigFactory {
                 stream.put("wsSettings", JSONObject().put("path", path).put("headers", headers))
             }
             "grpc" -> stream.put("grpcSettings", JSONObject().put("serviceName", serviceName))
-            "tcp" -> Unit
+            "tcp" -> {
+                // Real, documented Xray feature: disguises the TCP stream's header bytes as a plain
+                // HTTP request, so shallow packet inspection sees what looks like ordinary HTTP
+                // traffic. This is packet-shape camouflage against deep packet inspection, not
+                // protocol tunneling -- it carries the same Xray-encrypted payload as plain TCP,
+                // just with HTTP-looking framing on top. Distinct from DNSTT, which is not implemented.
+                if (tcpHeaderType.equals("http", ignoreCase = true)) {
+                    val request = JSONObject()
+                        .put("version", "1.1")
+                        .put("method", "GET")
+                        .put("path", JSONArray(listOf(path.ifBlank { "/" })))
+                        .put("headers", JSONObject()
+                            .put("Host", JSONArray(listOf(hostHeader.ifBlank { sni })))
+                            .put("User-Agent", JSONArray(listOf(
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                            )))
+                            .put("Connection", JSONArray(listOf("keep-alive"))))
+                    stream.put("tcpSettings", JSONObject().put("header", JSONObject()
+                        .put("type", "http")
+                        .put("request", request)))
+                }
+            }
         }
         return stream
     }

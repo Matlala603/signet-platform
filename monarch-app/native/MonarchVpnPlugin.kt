@@ -10,6 +10,8 @@ import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
@@ -27,8 +29,18 @@ class MonarchVpnPlugin : Plugin() {
         o.put("userId", android.os.Process.myUid() / 100000)
         o.put("cert", certHash())
         o.put("emulator", isEmulator())
+        // Settings.Secure.ANDROID_ID survives uninstall/reinstall of this one app on this one device,
+        // unlike a plugin-generated UUID stored in app-private storage (wiped on uninstall). It changes
+        // on a factory reset, on a ROM reflash, and can differ across users on a multi-user device --
+        // documented limitations, not bugs. It is still combined with DEVICE_SALT server-side, same as
+        // before, so this alone never bypasses authentication or membership checks.
+        o.put("androidId", androidId())
         call.resolve(o)
     }
+
+    private fun androidId(): String = try {
+        android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: ""
+    } catch (t: Throwable) { "" }
 
     /** Opens an encrypted .monarch file. Only the details the UI needs come back, never the server config. */
     @PluginMethod
@@ -107,6 +119,47 @@ class MonarchVpnPlugin : Plugin() {
         val o = JSObject()
         o.put("lines", arr)
         call.resolve(o)
+    }
+
+    // Android Keystore-backed storage (EncryptedSharedPreferences): the AES key itself lives in
+    // the Keystore's hardware-backed store and never leaves it, so the stored value is unreadable
+    // without this exact app on this exact device, unlike a plain string in WebView localStorage.
+    private val securePrefs by lazy {
+        val masterKey = MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+        EncryptedSharedPreferences.create(
+            context, "monarch_secure", masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+        )
+    }
+
+    @PluginMethod
+    fun secureSet(call: PluginCall) {
+        val k = call.getString("key"); val v = call.getString("value")
+        if (k.isNullOrBlank()) { call.reject("No key given"); return }
+        try {
+            securePrefs.edit().putString(k, v ?: "").apply()
+            call.resolve()
+        } catch (t: Throwable) { call.reject(t.message ?: "Could not save securely") }
+    }
+
+    @PluginMethod
+    fun secureGet(call: PluginCall) {
+        val k = call.getString("key")
+        if (k.isNullOrBlank()) { call.reject("No key given"); return }
+        try {
+            val o = JSObject(); o.put("value", securePrefs.getString(k, null))
+            call.resolve(o)
+        } catch (t: Throwable) { call.reject(t.message ?: "Could not read securely") }
+    }
+
+    @PluginMethod
+    fun secureClear(call: PluginCall) {
+        val k = call.getString("key")
+        try {
+            if (k.isNullOrBlank()) securePrefs.edit().clear().apply() else securePrefs.edit().remove(k).apply()
+            call.resolve()
+        } catch (t: Throwable) { call.reject(t.message ?: "Could not clear") }
     }
 
     private fun certHash(): String = try {

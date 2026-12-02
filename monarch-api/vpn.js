@@ -2,6 +2,8 @@
 const { seal } = require('./crypto');
 const isJson=v=>{try{JSON.parse(v);return true}catch{return false}};
 module.exports=({app,q,auth,admin,rank,RANK})=>{
+  require('./healthcheck').startHealthLoop(q);
+
   const get=async()=>Object.fromEntries((await q('select * from settings')).map(r=>[r.key,r.value]));
   const bump=()=>q("insert into settings values('revision','1') on conflict(key) do update set value=(settings.value::bigint+1)::text");
   const slug=s=>String(s).trim().toLowerCase().replace(/[^a-z0-9_-]+/g,'-');
@@ -42,7 +44,7 @@ function applyOverrides(config,sni,host){
     const s=await get(),r=rank(req.user),all=req.query.all==='1';
     const nets=await q('select * from networks where enabled order by priority,name');
     const rows=await q('select * from servers where enabled order by priority,name');
-    const servers=rows.map(x=>{const locked=RANK[x.tier]>r;return{id:x.id,name:x.name,country:x.country,city:x.city,protocol:x.protocol,enabled:true,priority:x.priority,package_id:x.tier,network_id:x.network_id||null,locked,...(locked?{}:{blob:seal({v:1,name:x.name,country:x.country,city:x.city,protocol:x.protocol,tier:x.tier,exp:null,note:'',config:x.config}).toString('base64')})}}).filter(x=>all||!x.locked);
+    const servers=rows.map(x=>{const locked=RANK[x.tier]>r;const online=x.online===null?null:!!x.online;return{id:x.id,name:x.name,country:x.country,city:x.city,protocol:x.protocol,enabled:true,priority:x.priority,package_id:x.tier,network_id:x.network_id||null,locked,online,checked_at:x.checked_at,...(locked?{}:{blob:seal({v:1,name:x.name,country:x.country,city:x.city,protocol:x.protocol,tier:x.tier,exp:null,note:'',config:x.config}).toString('base64')})}}).filter(x=>all||!x.locked);
     res.json({revision:+(s.revision||1),issued_at:new Date().toISOString(),update_mode:s.update_mode==='force'?'force':'prompt',force_update:s.update_mode==='force',note:s.note||'',servers,networks:nets.map(n=>({id:n.id,name:n.name,carrier:n.carrier,icon:n.icon,detail:n.detail,package_id:n.tier,priority:n.priority,enabled:true}))});
   });
   app.get('/api/v1/app/update',async(req,res)=>{const s=await get();res.json({version_code:+s.version_code||0,version_name:s.version_name||'',required:s.required==='true',apk_url:s.apk_url||'',sha256:s.sha256||'',release_notes:s.release_notes||'',size_bytes:+s.size_bytes||0})});
