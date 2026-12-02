@@ -41,7 +41,6 @@ const log=m=>store.set('ml',[{t:Date.now(),m},...store.get('ml',[])].slice(0,100
 const S={vpn:{state:'idle',message:'',uptimeMs:0,label:''},loadErr:null,token:'',tab:'home',sub:null,me:null,files:[],news:[],plans:[],tickets:[],srv:{servers:[],networks:[],note:'',revision:0},info:{},filter:'all',step:'email',email:'',diag:null,upd:null};
 const saveCache=()=>store.set('mc',{me:S.me,files:S.files,news:S.news,plans:S.plans,tickets:S.tickets,info:S.info,srv:S.srv});
 const isActive=()=>!!(S.me&&new Date(S.me.expires_at)>new Date());
-{const c=store.get('mc',null);if(S.token&&c&&c.me)Object.assign(S,{me:c.me,files:c.files||[],news:c.news||[],plans:c.plans||[],tickets:c.tickets||[],info:c.info||{},srv:c.srv||S.srv})}
 S.imports=store.get('mi',[]);
 S.custom=store.get('mc2',[]);
 S.setupMode='direct';
@@ -400,5 +399,17 @@ document.addEventListener('click',async e=>{const t=e.target.closest('[data-a]')
 document.addEventListener('visibilitychange',async()=>{if(document.visibilityState!=='visible'||!S.token||!S.me)return;try{S.me=await api('/api/me');S.files=await api('/api/files');S.plans=await api('/api/plans');saveCache();if(P.updates)await loadServers(true);render()}catch{}});
 const SB=PL('StatusBar');if(SB){try{SB.setOverlaysWebView({overlay:false});SB.setBackgroundColor({color:'#000000'});SB.setStyle({style:'DARK'})}catch{}}
 window.addEventListener('online',()=>{S.token?load():register()});
-tokenLoad().then(t=>{if(t&&t.length>30)S.token=t;render();guardEnv().then(()=>{if(!S.blocked){if(S.token)load();else register()}})});pollVpn();
+tokenLoad().then(t=>{
+  if(t&&t.length>30){
+    S.token=t;
+    // Restore the last-known account, library and servers from the phone's own cache so the app
+    // opens instantly with no spinner and no network wait -- load() below then refreshes it quietly
+    // in the background. This is the fix for "needs internet every time it opens".
+    const c=store.get('mc',null);
+    if(c&&c.me)Object.assign(S,{me:c.me,files:c.files||[],news:c.news||[],plans:c.plans||[],tickets:c.tickets||[],info:c.info||{},srv:c.srv||S.srv});
+  }
+  render();
+  guardEnv().then(()=>{if(!S.blocked){if(S.token)load();else register()}});
+});
+pollVpn();
 })();
