@@ -62,6 +62,7 @@ object XrayConfigFactory {
         val path = query(uri, "path").ifBlank { "/" }
         val alpn = query(uri, "alpn")
         val serviceName = query(uri, "serviceName").ifBlank { query(uri, "service_name") }
+        val headerType = query(uri, "headerType").ifBlank { query(uri, "camouflage") }
         val labelFromLink = uri.fragment?.let(Uri::decode).orEmpty().trim()
         val label = requestedLabel.trim().ifBlank { labelFromLink.ifBlank { "Local VLESS Test" } }
 
@@ -241,6 +242,7 @@ object XrayConfigFactory {
         val path = query(uri, "path").ifBlank { "/" }
         val alpn = query(uri, "alpn")
         val serviceName = query(uri, "serviceName").ifBlank { query(uri, "service_name") }
+        val headerType = query(uri, "headerType").ifBlank { query(uri, "camouflage") }
         val labelFromLink = uri.fragment?.let(Uri::decode).orEmpty().trim()
         val label = requestedLabel.trim().ifBlank { labelFromLink.ifBlank { "Local Trojan Test" } }
 
