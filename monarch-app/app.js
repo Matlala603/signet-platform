@@ -300,18 +300,24 @@ function buildConfig(f){
 }
 function setupForm(){
   const m=S.setupMode,p=S.setupProto,needsId=p==='vless'||p==='vmess',needsPw=p==='trojan'||p==='ss';
-  return `<div class="card"><div class="chips">${SETUP_MODES.map(([k,l])=>`<button class="chip ${m===k?'on':''}" data-a="setmode" data-id="${k}">${esc(l)}</button>`).join('')}</div>
-  <p class="mut sm">${esc((SETUP_MODES.find(x=>x[0]===m)||[,,''])[2])}</p>
-  <label class="fl">Protocol<select id="su_proto">${['vless','vmess','trojan','ss'].map(x=>`<option value="${x}" ${p===x?'selected':''}>${x.toUpperCase()}</option>`).join('')}</select></label>
-  <input id="su_label" placeholder="Name (optional)">
-  <div class="btns"><input id="su_addr" placeholder="Server address" style="flex:2"><input id="su_port" placeholder="Port" inputmode="numeric" style="flex:1"></div>
+  const modeLabel={direct:'',"tcp-camo":'CUSTOM PAYLOAD',host:'CUSTOM HOST',sni:'CUSTOM SNI',https:''}[m];
+  const modeField=
+    m==='tcp-camo'?`<input id="su_host" placeholder="Disguise as this host (optional)">`:
+    m==='host'?`<input id="su_host" placeholder="Custom host" required>`:
+    m==='sni'?`<input id="su_sni" placeholder="Custom SNI" required>`:'';
+  return `<div class="card">
+  <label class="fl">SELECT SERVER<div class="btns"><input id="su_addr" placeholder="Server address" style="flex:2"></div></label>
+  <label class="fl">SELECT PORT<input id="su_port" placeholder="443" inputmode="numeric"></label>
+  <label class="fl">PROTOCOL<select id="su_proto">${['vless','vmess','trojan','ss'].map(x=>`<option value="${x}" ${p===x?'selected':''}>${x.toUpperCase()}</option>`).join('')}</select></label>
   ${needsId?'<input id="su_id" placeholder="UUID">':''}
   ${needsPw?'<input id="su_pw" placeholder="Password">':''}
-  ${m==='host'?'<input id="su_host" placeholder="Host header">':''}
-  ${(m==='sni'||m==='https')?'<input id="su_sni" placeholder="SNI (server name)">':''}
-  ${m!=='direct'&&m!=='tcp-camo'?'<input id="su_path" placeholder="Path (optional, default /)">':''}
-  ${m==='sni'?`<div class="rw" style="padding:6px 0">${tgl('su_insecure')}<div class="rt"><b>Allow self-signed certificate</b></div></div>`:''}
-  <div class="btns"><button class="btn primary" data-a="su_connect">${ic('bolt',16)} Build and connect</button><button class="btn" data-a="su_save">${ic('plus',16)} Save</button></div></div>`
+  <input id="su_label" placeholder="Name this server (optional)">
+  <label class="fl">CONNECTION MODE<select id="su_mode" data-a="su_modechange">${SETUP_MODES.map(([k,l])=>`<option value="${k}" ${m===k?'selected':''}>${l}</option>`).join('')}</select></label>
+  <p class="mut sm" style="margin-top:-6px">${esc((SETUP_MODES.find(x=>x[0]===m)||[,,''])[2])}</p>
+  ${modeField?`<label class="fl">${modeLabel}${modeField}</label>`:''}
+  ${(m==='sni')?`<div class="rw" style="padding:4px 0">${tgl('su_insecure')}<div class="rt"><b>Allow self-signed certificate</b></div></div>`:''}
+  <button class="btn primary" style="margin-top:4px" data-a="su_connect">${ic('bolt',16)} Start</button>
+  <button class="btn sm" data-a="su_save">${ic('plus',16)} Save for later</button></div>`
 }
 function readSetupForm(){
   return{mode:S.setupMode,proto:document.getElementById('su_proto').value,
@@ -330,7 +336,10 @@ async function importFile(f){
   const u=new Uint8Array(await f.arrayBuffer());let bin='';for(let k=0;k<u.length;k++)bin+=String.fromCharCode(u[k]);
   const m=await V.importConfig({data:btoa(bin)});const list=[{id:'i'+Date.now(),...m,blob:btoa(bin)},...store.get('mi',[])].slice(0,30);
   store.set('mi',list);S.imports=list;log('Imported '+m.name);toast('Imported '+m.name);render()}
-document.addEventListener('change',async e=>{if(e.target&&e.target.id==='impf'){try{await importFile(e.target.files[0])}catch(err){toast(err.message)}e.target.value=''}});
+document.addEventListener('change',async e=>{
+  if(e.target&&e.target.id==='impf'){try{await importFile(e.target.files[0])}catch(err){toast(err.message)}e.target.value='';return}
+  const t=e.target.closest('[data-a]');if(t&&A[t.dataset.a]){try{await A[t.dataset.a](t.dataset,t)}catch(err){toast(err.message)}}
+});
 async function guardEnv(){const e=await envInfo();if(e.emulator)S.blocked='Monarch cannot run on an emulator.';else if(e.userId!==0)S.blocked='Monarch cannot run in a cloned app or a second space. Please use it on your main profile.';if(S.blocked)render()}
 async function connectVpn(id,imp){
   const B=PL('MonarchVpn');if(!B)throw new Error('Connecting works in the installed Monarch app');
@@ -362,6 +371,7 @@ const A={
  tab(d){S.tab=d.t;S.sub=null;S.animate=true;render()},
  sub(d){S.sub=d.s||null;S.animate=true;if(d.s==='diagnostics')diag();else if(d.s==='update')chkupd();else render()},
 setmode(d){S.setupMode=d.id;render()},
+ su_modechange(){S.setupMode=document.getElementById('su_mode').value;render()},
  async su_connect(){let cfg,f;try{f=readSetupForm();cfg=buildConfig(f)}catch(e){toast(e.message);return}
    const B=PL('MonarchVpn');if(!B){toast('Connecting works in the installed Monarch app');return}
    if(!isActive()){toast('Your membership has ended. Choose a plan in Account');return}
