@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.TrafficStats
@@ -17,13 +16,15 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
-import java.io.FileDescriptor
+import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/** Monarch tunnel: Xray core (libgojni) -> local SOCKS 10808, vtun2socks moves the Android TUN into it, pdnsd answers DNS. */
+/** Xray -> loopback SOCKS -> vtun2socks. DNS: vtun -> pdnsd -> Xray TCP forwarding -> proxy. */
 class MonarchVpnService : VpnService() {
     companion object {
         private const val TAG = "MonarchVpn"
@@ -32,376 +33,305 @@ class MonarchVpnService : VpnService() {
         private const val CHANNEL = "monarch_vpn"
         private const val NOTIF_ID = 3101
         private const val TUN_MTU = 1500
-        private const val TUN_CLIENT = "10.18.0.2"
-        private const val TUN_ROUTER = "10.18.0.1"
-        private const val TUN_PREFIX = 30
-        private const val TUN_NETMASK = "255.255.255.252"
-        private const val SOCKS_HOST = "127.0.0.1"
         private const val SOCKS_PORT = 10808
-        private const val DNS_BIND = "127.0.0.1"
         private const val DNS_PORT = 15053
-        private val FALLBACK_DNS = listOf("1.1.1.1", "8.8.8.8")
+        private const val LOOPBACK = "127.0.0.1"
         private val ring = ArrayList<String>()
-
-        /** Keeps the last 200 engine events so Diagnostics can show what the core is doing. */
-        fun logLine(msg: String) {
-            val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-            synchronized(ring) {
-                ring.add("$stamp $msg")
-                if (ring.size > 200) ring.removeAt(0)
-            }
-            Log.d(TAG, msg)
-        }
-        fun logs(): List<String> = synchronized(ring) { ArrayList(ring) }
-
-        @Volatile var state: String = "idle"
-        @Volatile var message: String = ""
-        @Volatile var connectedAt: Long = 0L
-        @Volatile var label: String = ""
-        @Volatile private var pendingConfig: String? = null
+        // Process-wide: a destroyed Service must finish closing its JNI core before a new instance starts.
+        private val sessionExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "monarch-session").also { it.isDaemon = true } }
+        @Volatile var state = "idle"
+        @Volatile var message = ""
+        @Volatile var connectedAt = 0L
+        @Volatile var label = ""
         @Volatile private var baseRx = 0L
         @Volatile private var baseTx = 0L
-
-        /** Bytes moved through the tunnel since this connection started (the app's own network traffic). */
-        fun rxBytes(): Long {
-            if (state != "connected") return 0L
-            val v = TrafficStats.getUidRxBytes(android.os.Process.myUid())
-            return if (v < 0) 0L else (v - baseRx).coerceAtLeast(0L)
+        fun logLine(msg: String) {
+            val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            synchronized(ring) { ring.add("$stamp ${msg.take(500)}"); if (ring.size > 200) ring.removeAt(0) }
+            Log.d(TAG, msg.take(500))
         }
-        fun txBytes(): Long {
-            if (state != "connected") return 0L
-            val v = TrafficStats.getUidTxBytes(android.os.Process.myUid())
-            return if (v < 0) 0L else (v - baseTx).coerceAtLeast(0L)
-        }
-
+        fun logs(): List<String> = synchronized(ring) { ArrayList(ring) }
+        /** UID transport totals, including core/overhead/app traffic; NOT TUN payload counters. */
+        fun rxBytes(): Long = if (state != "connected") 0 else (TrafficStats.getUidRxBytes(android.os.Process.myUid()) - baseRx).coerceAtLeast(0)
+        fun txBytes(): Long = if (state != "connected") 0 else (TrafficStats.getUidTxBytes(android.os.Process.myUid()) - baseTx).coerceAtLeast(0)
+        fun uptimeMs(): Long = if (state == "connected" && connectedAt > 0) SystemClock.elapsedRealtime() - connectedAt else 0L
         fun start(context: Context, configJson: String, serverLabel: String) {
-            pendingConfig = configJson
-            label = serverLabel
-            state = "starting"
-            message = "Preparing"
-            connectedAt = 0L
-            launch(context, ACTION_CONNECT)
+            val intent = Intent(context, MonarchVpnService::class.java).setAction(ACTION_CONNECT)
+                .putExtra("config", configJson).putExtra("label", serverLabel)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
         }
-
         fun stop(context: Context) {
-            if (state == "idle") return
-            launch(context, ACTION_DISCONNECT)
-        }
-
-        fun uptimeMs(): Long = if (state == "connected" && connectedAt > 0L) SystemClock.elapsedRealtime() - connectedAt else 0L
-
-        private fun launch(context: Context, action: String) {
-            val intent = Intent(context, MonarchVpnService::class.java).setAction(action)
+            val intent = Intent(context, MonarchVpnService::class.java).setAction(ACTION_DISCONNECT)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
         }
     }
 
-    private val stopping = AtomicBoolean(false)
-    private var worker: Thread? = null
-    private var core: FriendLibv2rayBridge? = null
-    private var pdnsd: ProcHandle? = null
-    private var vtun: ProcHandle? = null
-    private var tun: ParcelFileDescriptor? = null
-    private var localDnsPort = DNS_PORT
+    private class Session(val id: Long, val label: String) {
+        val cancelled = AtomicBoolean(false)
+        val deadline = SystemClock.elapsedRealtime() + 45_000L
+        @Volatile var socket: Socket? = null
+        @Volatile var dnsSocket: DatagramSocket? = null
+        var core: FriendLibv2rayBridge? = null
+        var pdnsd: ProcHandle? = null
+        var vtun: ProcHandle? = null
+        var tun: ParcelFileDescriptor? = null
+        fun cancel() { cancelled.set(true); runCatching { socket?.close() }; runCatching { dnsSocket?.close() } }
+        fun close() {
+            cancel()
+            // All resources belong to this session. Never close a service-global resource from an old callback.
+            runCatching { tun?.close() }; tun = null
+            runCatching { vtun?.terminate() }; vtun = null
+            runCatching { pdnsd?.terminate() }; pdnsd = null
+            runCatching { core?.stop() }; core = null
+        }
+    }
+    private val generation = AtomicLong(0)
+    private val serial get() = sessionExecutor
+    @Volatile private var active: Session? = null
+    @Volatile private var destroyed = false
 
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val id = generation.incrementAndGet()
+        active?.cancel() // Close blocking verification IO immediately; core start/stop remains serialized.
         when (intent?.action) {
             ACTION_CONNECT -> {
-                logLine("connect requested: $label")
                 goForeground("Connecting")
-                val cfg = pendingConfig
-                if (cfg.isNullOrBlank()) {
-                    setState("error", "No server config")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                    return START_NOT_STICKY
+                val cfg = intent.getStringExtra("config").orEmpty()
+                val name = intent.getStringExtra("label").orEmpty()
+                state = "starting"; message = "Preparing"; connectedAt = 0L; label = name
+                serial.execute {
+                    active?.close(); active = null
+                    if (generation.get() != id || destroyed) return@execute
+                    val session = Session(id, name); active = session
+                    connect(session, cfg)
                 }
-                teardown()
-                stopping.set(false)
-                worker = Thread({ connect(cfg) }, "monarch-connect").also { it.start() }
             }
             ACTION_DISCONNECT -> {
                 goForeground("Disconnecting")
-                teardown()
-                setState("idle", "")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                serial.execute {
+                    active?.close(); active = null
+                    synchronized(this) {
+                        if (generation.get() == id && !destroyed) {
+                            setState("idle", ""); connectedAt = 0L
+                            stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId)
+                        }
+                    }
+                }
             }
-            else -> stopSelf()
+            else -> stopSelf(startId)
         }
         return START_NOT_STICKY
     }
-
-    override fun onRevoke() {
-        teardown()
-        setState("idle", "")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    override fun onDestroy() {
-        teardown()
-        if (state != "error") setState("idle", "")
-        super.onDestroy()
-    }
-
-    private fun connect(configJson: String) {
-        try {
-            setState("starting", "Starting secure core")
-            BinaryInstaller.installAll(this)
-            val resolvers = underlyingDns().ifEmpty { FALLBACK_DNS }
-            startCore(configJson)
-            waitForPort(SOCKS_HOST, SOCKS_PORT, 8_000L)
-            setState("starting", "Testing the server")
-            verifyUpstream()
-            setState("starting", "Preparing DNS")
-            startPdnsd(resolvers)
-            setState("starting", "Opening tunnel")
-            val pfd = buildTun() ?: throw IllegalStateException("Android did not allow the VPN tunnel")
-            tun = pfd
-            startTun2Socks(pfd)
-            if (stopping.get()) return
-            baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
-            baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid()).coerceAtLeast(0L)
-            connectedAt = SystemClock.elapsedRealtime()
-            setState("connected", "")
-            notify("Connected to $label")
-        } catch (t: Throwable) {
-            logLine("error: ${t.javaClass.simpleName}: ${t.message}")
-            if (!stopping.get()) {
-                teardown()
-                setState("error", t.message?.take(140) ?: "Connection failed")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-        }
-    }
-
-    private fun startCore(config: String) {
-        val dir = File(filesDir, "xray").apply { mkdirs() }
-        val bridge = FriendLibv2rayBridge.createOrNull(this) { line -> logLine("xray: $line") }
-            ?: throw IllegalStateException("The secure core is missing from this build")
-        try {
-            bridge.start(config, dir.absolutePath, 0)
-            core = bridge
-        } catch (t: Throwable) {
-            runCatching { bridge.stop() }
-            throw t
-        }
-    }
-
-    private fun waitForPort(host: String, port: Int, timeoutMs: Long) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        var last: Throwable? = null
-        while (System.currentTimeMillis() < deadline) {
-            if (stopping.get()) throw IllegalStateException("Cancelled")
-            try {
-                Socket().use { it.connect(InetSocketAddress(host, port), 400) }
-                return
-            } catch (t: Throwable) {
-                last = t
-                Thread.sleep(150L)
-            }
-        }
-        throw IllegalStateException("The secure core did not start. Check the server config", last)
-    }
-
-    /** Sends a tiny real request through the secure core. If the server does not answer, we stop instead of showing a fake Connected. */
-    private fun verifyUpstream() {
-        val host = "connectivitycheck.gstatic.com"
-        try {
-            Socket().use { s ->
-                s.connect(InetSocketAddress(SOCKS_HOST, SOCKS_PORT), 3_000)
-                s.soTimeout = 15_000
-                val out = s.getOutputStream()
-                val inp = s.getInputStream()
-                out.write(byteArrayOf(5, 1, 0)); out.flush()
-                val a = ByteArray(2); readFully(inp, a)
-                if (a[0].toInt() != 5 || a[1].toInt() != 0) throw IllegalStateException("The secure core did not answer correctly")
-                val hb = host.toByteArray(Charsets.US_ASCII)
-                val req = ByteArray(7 + hb.size)
-                req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = hb.size.toByte()
-                System.arraycopy(hb, 0, req, 5, hb.size)
-                req[5 + hb.size] = 0; req[6 + hb.size] = 80
-                out.write(req); out.flush()
-                val h = ByteArray(4); readFully(inp, h)
-                if (h[1].toInt() != 0) throw IllegalStateException("The server refused the connection (code ${h[1]})")
-                val rest = when (h[3].toInt()) { 1 -> 6; 4 -> 18; 3 -> inp.read() + 2; else -> 6 }
-                readFully(inp, ByteArray(rest))
-                out.write("GET /generate_204 HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray()); out.flush()
-                val buf = ByteArray(12)
-                val n = inp.read(buf)
-                if (n < 5 || !String(buf, 0, n).startsWith("HTTP/")) throw IllegalStateException("The server did not pass traffic")
-                logLine("server test passed")
-            }
-        } catch (e: java.net.SocketTimeoutException) {
-            throw IllegalStateException("The server did not answer. Check its config or try another server")
-        } catch (e: java.io.IOException) {
-            throw IllegalStateException("The server closed the connection. Check its config or try another server")
-        }
-    }
-
-    private fun readFully(i: java.io.InputStream, b: ByteArray) {
-        var off = 0
-        while (off < b.size) {
-            val n = i.read(b, off, b.size - off)
-            if (n < 0) throw java.io.IOException("closed")
-            off += n
-        }
-    }
-
-    private fun startPdnsd(resolvers: List<String>) {
-        val dir = File(filesDir, "xray").apply { mkdirs() }
-        val cache = File(dir, "pdnsd_cache").apply { mkdirs() }
-        localDnsPort = freeUdpPort(DNS_PORT)
-        val servers = resolvers.distinct().joinToString("\n\n") { ip ->
-            "server {\n    ip = $ip;\n    port = 53;\n    timeout = 6;\n    uptest = none;\n    interval = 10m;\n    purge_cache = off;\n}"
-        }
-        val conf = File(dir, "pdnsd.conf")
-        conf.writeText(
-            "global {\n    perm_cache = 2048;\n    cache_dir = \"${cache.absolutePath}\";\n    server_ip = $DNS_BIND;\n    server_port = $localDnsPort;\n" +
-                "    status_ctl = off;\n    query_method = tcp_only;\n    min_ttl = 15m;\n    max_ttl = 1w;\n    timeout = 10;\n    daemon = off;\n    tcp_server = on;\n    run_ipv4 = on;\n}\n\n$servers\n"
-        )
-        val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "pdnsd")
-        val proc = ProcessBuilder(bin.absolutePath, "--nodaemon", "--config-file", conf.absolutePath)
-            .directory(dir).redirectErrorStream(true).start()
-        pdnsd = ProcHandle(proc, "pdnsd").also { it.startLogPump { l -> logLine("dns: $l") } }
-    }
-
-    private fun buildTun(): ParcelFileDescriptor? {
-        val builder = Builder()
-            .setSession("Monarch")
-            .addDisallowedApplication(packageName)
-            .addAddress(TUN_CLIENT, TUN_PREFIX)
-            .addRoute("0.0.0.0", 0)
-            .setMtu(TUN_MTU)
-        val dns = linkedSetOf<String>()
-        dns.addAll(FALLBACK_DNS)
-        dns.addAll(underlyingDns())
-        dns.forEach { runCatching { builder.addDnsServer(it) } }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching { builder.setBlocking(false) }
-            runCatching { builder.setMetered(false) }
-        }
-        return builder.establish()
-    }
-
-    private fun startTun2Socks(pfd: ParcelFileDescriptor) {
-        val dir = File(filesDir, "xray").apply { mkdirs() }
-        val sock = File(dir, "vtun.sock").apply { delete() }
-        val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "vtun2socks")
-        val args = listOf(
-            bin.absolutePath, "--logger", "stdout", "--loglevel", "notice",
-            "--sock-path", sock.absolutePath, "--tunmtu", TUN_MTU.toString(),
-            "--netif-ipaddr", TUN_ROUTER, "--netif-netmask", TUN_NETMASK,
-            "--socks-server-addr", "$SOCKS_HOST:$SOCKS_PORT",
-            "--dnsgw", "$DNS_BIND:$localDnsPort", "--enable-udprelay",
-        )
-        val proc = ProcessBuilder(args).directory(dir).redirectErrorStream(true).start()
-        vtun = ProcHandle(proc, "vtun2socks").also { it.startLogPump { l -> logLine("tun: $l") } }
-        waitForFile(sock, 4_000L)
-        sendFd(sock, pfd.fileDescriptor)
-        Thread({
-            val exit = try { proc.waitFor() } catch (_: InterruptedException) { return@Thread }
-            if (!stopping.get()) {
-                Log.w(TAG, "vtun2socks exited: $exit")
-                teardown()
-                setState("error", "The tunnel stopped unexpectedly")
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-            }
-        }, "monarch-vtun").also { it.isDaemon = true; it.start() }
-    }
-
-    private fun waitForFile(file: File, timeoutMs: Long) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            if (stopping.get()) throw IllegalStateException("Cancelled")
-            if (file.exists()) return
-            Thread.sleep(80L)
-        }
-        throw IllegalStateException("The tunnel bridge did not start")
-    }
-
-    private fun sendFd(sock: File, fd: FileDescriptor) {
-        val deadline = System.currentTimeMillis() + 4_000L
-        var last: Throwable? = null
-        while (System.currentTimeMillis() < deadline) {
-            if (stopping.get()) throw IllegalStateException("Cancelled")
-            try {
-                LocalSocket().use { s ->
-                    s.connect(LocalSocketAddress(sock.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-                    s.setFileDescriptorsForSend(arrayOf(fd))
-                    s.outputStream.write(byteArrayOf(42))
-                    s.outputStream.flush()
-                    s.setFileDescriptorsForSend(null)
-                    return
-                }
-            } catch (t: Throwable) {
-                last = t
-                Thread.sleep(120L)
-            }
-        }
-        throw IllegalStateException("Could not hand the tunnel to the bridge", last)
-    }
-
-    private fun freeUdpPort(preferred: Int): Int {
-        fun free(p: Int) = try { DatagramSocket(p).use { true } } catch (_: Throwable) { false }
-        if (free(preferred)) return preferred
-        return try { DatagramSocket(0).use { it.localPort } } catch (_: Throwable) { preferred }
-    }
-
-    private fun underlyingDns(): List<String> = try {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val net = cm.activeNetwork
-        if (net == null) emptyList() else cm.getLinkProperties(net)?.dnsServers.orEmpty()
-            .mapNotNull { it.hostAddress }.filter { it.isNotBlank() && !it.contains(':') }.distinct()
-    } catch (_: Throwable) { emptyList() }
-
+    override fun onRevoke() { shutdown(); super.onRevoke() }
+    override fun onDestroy() { shutdown(); super.onDestroy() }
     @Synchronized
-    private fun teardown() {
-        stopping.set(true)
-        runCatching { worker?.interrupt() }
-        worker = null
-        runCatching { core?.stop() }
-        core = null
-        runCatching { vtun?.destroy() }
-        runCatching { vtun?.destroyForcibly() }
-        vtun = null
-        runCatching { pdnsd?.destroy() }
-        runCatching { pdnsd?.destroyForcibly() }
-        pdnsd = null
-        runCatching { tun?.close() }
-        tun = null
+    private fun shutdown() {
+        if (destroyed) return
+        destroyed = true; generation.incrementAndGet(); active?.cancel()
+        serial.execute { active?.close(); active = null }
         connectedAt = 0L
+        if (state != "error") setState("idle", "")
+        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
-
-    private fun setState(s: String, m: String) { state = s; message = m; logLine("state: $s ${m}".trim()) }
-
+    private fun current(s: Session) = !destroyed && !s.cancelled.get() && generation.get() == s.id && active === s
+    private fun check(s: Session) {
+        if (!current(s)) throw InterruptedException("Connection cancelled")
+        if (state != "connected" && SystemClock.elapsedRealtime() > s.deadline) throw IllegalStateException("Startup exceeded 45 seconds. Check proxy, DNS and network access.")
+    }
+    @Synchronized
+    private fun stage(s: Session, text: String) { check(s); setState("starting", text) }
+    private fun connect(s: Session, raw: String) {
+        try {
+            require(raw.isNotBlank()) { "No server config." }
+            stage(s, "Installing engine assets")
+            BinaryInstaller.installAll(this)
+            val config = XrayConfigFactory.withTunnelDns(raw)
+            stage(s, "Starting secure core")
+            val bridge = FriendLibv2rayBridge.createOrNull(this) { event ->
+                if (event == "Monarch core startup" || event == "Monarch core shutdown") logLine(event)
+                else logLine("Core status event (details omitted to protect credentials)")
+            }
+                ?: throw IllegalStateException("Secure core unavailable. Install the ARM64 Android build with its engine assets.")
+            s.core = bridge // Publish before start so partial starts are always stopped on failure.
+            bridge.start(config, File(filesDir, "xray").absolutePath, 0)
+            waitForPort(s, SOCKS_PORT, "SOCKS listener", 8_000)
+            waitForPort(s, XrayConfigFactory.DNS_FORWARD_PORT, "DNS forwarding listener", 3_000)
+            stage(s, "Testing proxy traffic")
+            verifyUpstream(s)
+            stage(s, "Checking tunneled DNS")
+            startPdnsd(s)
+            verifyDns(s)
+            stage(s, "Opening Android tunnel")
+            s.tun = buildTun() ?: throw IllegalStateException("Android refused the VPN interface. Grant VPN permission and disconnect other VPN apps.")
+            startTun2Socks(s)
+            // Catch immediate bridge/DNS exits before reporting connected.
+            Thread.sleep(250); check(s)
+            require(s.vtun?.isAlive() == true && s.pdnsd?.isAlive() == true) { "Tunnel or DNS bridge exited during startup. See Diagnostics." }
+            baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid()).coerceAtLeast(0)
+            baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid()).coerceAtLeast(0)
+            synchronized(this) {
+                check(s); connectedAt = SystemClock.elapsedRealtime(); setState("connected", "")
+                notify("Connected to ${s.label}")
+            }
+        } catch (t: Throwable) {
+            val shouldReport = current(s)
+            s.close()
+            if (active === s) active = null
+            synchronized(this) {
+            if (shouldReport && generation.get() == s.id && !destroyed) {
+                // Do not put engine exceptions/config contents (credentials) into diagnostics.
+                val text = if (t is IllegalArgumentException || t is IllegalStateException) t.message?.take(180) ?: "Invalid config" else
+                    "Startup failed (${t.javaClass.simpleName}). Check server settings, network and Diagnostics."
+                connectedAt = 0L; setState("error", text)
+                stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            }
+            }
+        }
+    }
+    private fun waitForPort(s: Session, port: Int, name: String, timeout: Long) {
+        val end = SystemClock.elapsedRealtime() + timeout
+        while (SystemClock.elapsedRealtime() < end) {
+            check(s)
+            try { Socket().use { sock -> s.socket = sock; sock.connect(InetSocketAddress(LOOPBACK, port), 300) }; s.socket = null; return }
+            catch (_: java.io.IOException) { s.socket = null; Thread.sleep(100) }
+        }
+        throw IllegalStateException("$name did not open within ${timeout / 1000}s. Check core compatibility and config.")
+    }
+    private fun verifyUpstream(s: Session) {
+        try {
+            Socket().use { sock ->
+                s.socket = sock; check(s)
+                sock.connect(InetSocketAddress(LOOPBACK, SOCKS_PORT), 1000); sock.soTimeout = 7000
+                val out = sock.getOutputStream(); val input = sock.getInputStream()
+                out.write(byteArrayOf(5, 1, 0)); out.flush()
+                val auth = ByteArray(2); readFully(s, input, auth)
+                require(auth[0].toInt() == 5 && auth[1].toInt() == 0) { "Local SOCKS negotiation failed." }
+                // Literal destination avoids a DNS bootstrap lookup for this test.
+                out.write(byteArrayOf(5, 1, 0, 1, 1, 1, 1, 1, 0, 80)); out.flush()
+                val h = ByteArray(4); readFully(s, input, h)
+                require(h[0].toInt() == 5 && h[1].toInt() == 0) { "Proxy refused test traffic. Check credentials and transport." }
+                val rest = when (h[3].toInt() and 255) { 1 -> 6; 4 -> 18; 3 -> { val n = input.read(); require(n >= 0); n + 2 }; else -> throw IllegalStateException("Invalid SOCKS reply.") }
+                readFully(s, input, ByteArray(rest))
+                out.write("GET / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n".toByteArray()); out.flush()
+                val first = ByteArray(5); readFully(s, input, first)
+                require(String(first, Charsets.US_ASCII) == "HTTP/") { "Proxy did not return HTTP traffic from the test endpoint." }
+            }
+        } catch (e: java.net.SocketTimeoutException) { throw IllegalStateException("Proxy traffic test timed out after 7s. Endpoint 1.1.1.1:80 may be blocked; check transport and credentials.") }
+        finally { s.socket = null }
+    }
+    private fun readFully(s: Session, input: java.io.InputStream, bytes: ByteArray) {
+        var off = 0
+        while (off < bytes.size) { check(s); val n = input.read(bytes, off, bytes.size - off); if (n < 0) throw java.io.IOException("Proxy closed test connection"); off += n }
+    }
+    private fun startPdnsd(s: Session) {
+        val dir = File(filesDir, "xray")
+        val cache = File(dir, "pdnsd_cache").apply { mkdirs() }
+        val conf = File(dir, "pdnsd.conf")
+        conf.writeText("""global {
+    perm_cache = 0;
+    cache_dir = "${cache.absolutePath}";
+    server_ip = 127.0.0.1;
+    server_port = $DNS_PORT;
+    status_ctl = off;
+    query_method = tcp_only;
+    min_ttl = 0;
+    max_ttl = 1h;
+    timeout = 7;
+    daemon = off;
+    tcp_server = on;
+    run_ipv4 = on;
+}
+server {
+    ip = 127.0.0.1;
+    port = ${XrayConfigFactory.DNS_FORWARD_PORT};
+    timeout = 6;
+    uptest = none;
+    purge_cache = on;
+}
+""")
+        val proc = ProcessBuilder(BinaryInstaller.ensureExecutableFromNativeLib(this, "pdnsd").absolutePath, "--nodaemon", "--config-file", conf.absolutePath)
+            .directory(dir).redirectErrorStream(true).start()
+        s.pdnsd = ProcHandle(proc, "pdnsd").also { it.startLogPump { logLine("dns: $it") } }
+        monitor(s, proc, "DNS bridge")
+        waitForPort(s, DNS_PORT, "DNS bridge", 3_000)
+    }
+    private fun verifyDns(s: Session) {
+        // A real query through pdnsd and the selected proxy; no direct fallback is allowed.
+        val query = byteArrayOf(0x4d, 0x56, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0, 0, 1, 0, 1)
+        DatagramSocket().use { sock ->
+            s.dnsSocket = sock; check(s); sock.soTimeout = 8000
+            sock.connect(InetSocketAddress(LOOPBACK, DNS_PORT)); sock.send(DatagramPacket(query, query.size))
+            val buf = ByteArray(4096); val response = DatagramPacket(buf, buf.size)
+            try { sock.receive(response) } catch (e: java.net.SocketTimeoutException) { throw IllegalStateException("Tunneled DNS timed out after 8s. Proxy must permit TCP to 1.1.1.1:53.") }
+            require(response.length >= 12 && buf[0] == query[0] && buf[1] == query[1] && (buf[2].toInt() and 128) != 0 && (buf[3].toInt() and 15) == 0 && ((buf[6].toInt() and 255) * 256 + (buf[7].toInt() and 255)) > 0) { "Tunneled DNS returned an invalid or unsuccessful answer. Check resolver reachability through proxy." }
+        }
+        s.dnsSocket = null; check(s)
+    }
+    private fun buildTun(): ParcelFileDescriptor? {
+        val b = Builder().setSession("Monarch").addDisallowedApplication(packageName)
+            .addAddress("10.18.0.2", 30).addRoute("0.0.0.0", 0).addDnsServer("10.18.0.1").setMtu(TUN_MTU)
+        // Android blocks a family with no address/route/DNS of that family. Do NOT call allowFamily(AF_INET6)
+        // or add ::/0: vtun's configured bridge is IPv4-only. App UID is excluded to prevent engine loops.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) { b.setBlocking(false); b.setMetered(false) }
+        return b.establish()
+    }
+    private fun startTun2Socks(s: Session) {
+        val dir = File(filesDir, "xray"); val path = File(dir, "vtun.sock").apply { delete() }
+        val bin = BinaryInstaller.ensureExecutableFromNativeLib(this, "vtun2socks")
+        val args = listOf(bin.absolutePath, "--logger", "stdout", "--loglevel", "notice", "--sock-path", path.absolutePath,
+            "--tunmtu", TUN_MTU.toString(), "--netif-ipaddr", "10.18.0.1", "--netif-netmask", "255.255.255.252",
+            "--socks-server-addr", "$LOOPBACK:$SOCKS_PORT", "--dnsgw", "$LOOPBACK:$DNS_PORT", "--enable-udprelay")
+        val proc = ProcessBuilder(args).directory(dir).redirectErrorStream(true).start()
+        s.vtun = ProcHandle(proc, "vtun2socks").also { it.startLogPump { logLine("tun: $it") } }
+        monitor(s, proc, "Tunnel bridge")
+        val end = SystemClock.elapsedRealtime() + 4000
+        while (!path.exists() && SystemClock.elapsedRealtime() < end) { check(s); require(s.vtun?.isAlive() == true) { "Tunnel bridge exited before creating its socket." }; Thread.sleep(80) }
+        require(path.exists()) { "Tunnel bridge did not create its socket within 4s." }
+        var sent = false
+        val fdEnd = SystemClock.elapsedRealtime() + 3000
+        while (!sent && SystemClock.elapsedRealtime() < fdEnd) {
+            check(s)
+            try {
+                LocalSocket().use { sock ->
+                    sock.connect(LocalSocketAddress(path.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+                    sock.setFileDescriptorsForSend(arrayOf(s.tun!!.fileDescriptor)); sock.outputStream.write(byteArrayOf(42)); sock.outputStream.flush()
+                    sock.setFileDescriptorsForSend(null)
+                }
+                sent = true
+            } catch (_: java.io.IOException) { Thread.sleep(100) }
+        }
+        require(sent) { "Could not hand Android TUN descriptor to bridge within 3s." }
+    }
+    private fun monitor(s: Session, process: Process, name: String) {
+        Thread({
+            val exit = try { process.waitFor() } catch (_: InterruptedException) { return@Thread }
+            if (destroyed || !current(s)) return@Thread
+            runCatching { serial.execute {
+                if (!current(s)) return@execute
+                s.close(); if (active === s) active = null
+                synchronized(this) {
+                    if (generation.get() != s.id || destroyed) return@execute
+                    connectedAt = 0L; setState("error", "$name stopped (exit $exit). Reconnect or inspect Diagnostics.")
+                    stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+                }
+            } }
+        }, "monarch-watch-${s.id}").also { it.isDaemon = true; it.start() }
+    }
+    private fun setState(s: String, m: String) { state = s; message = m; logLine("state: $s $m".trim()) }
     private fun goForeground(text: String) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL) == null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL) == null)
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "Monarch connection", NotificationManager.IMPORTANCE_LOW))
-        }
-        val n = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(NOTIF_ID, n)
+        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, buildNotification(text), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(NOTIF_ID, buildNotification(text))
     }
-
-    private fun notify(text: String) {
-        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, buildNotification(text))
-    }
-
+    private fun notify(text: String) { (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID, buildNotification(text)) }
     private fun buildNotification(text: String): Notification {
-        val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
-            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
-        }
+        val open = packageManager.getLaunchIntentForPackage(packageName)?.let { PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE) }
         val off = PendingIntent.getService(this, 1, Intent(this, MonarchVpnService::class.java).setAction(ACTION_DISCONNECT), PendingIntent.FLAG_IMMUTABLE)
         val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
-        return b.setContentTitle("Monarch").setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true)
-            .setContentIntent(open)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", off)
-            .build()
+        return b.setContentTitle("Monarch").setContentText(text).setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true)
+            .setContentIntent(open).addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disconnect", off).build()
     }
 }

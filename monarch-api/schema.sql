@@ -24,3 +24,22 @@ alter table users add column if not exists label text default '';
 alter table users add column if not exists cert text default '';
 alter table servers add column if not exists online boolean default null;
 alter table servers add column if not exists checked_at timestamptz;
+create table if not exists tunnel_workers(
+  id text primary key,
+  name text not null default '',
+  host text not null,
+  port int not null default 443,
+  ws_path text not null,
+  client_uuid text not null,
+  location_id text,
+  state text not null default 'available',
+  enabled boolean not null default true,
+  last_seen timestamptz,
+  created_at timestamptz default now(),
+  metadata jsonb not null default '{}'::jsonb
+);
+alter table tunnel_workers add column if not exists state text not null default 'available';
+alter table tunnel_workers add column if not exists enabled boolean not null default true;
+alter table tunnel_workers add column if not exists last_seen timestamptz;
+alter table tunnel_workers add column if not exists location_id text;
+alter table tunnel_workers add column if not exists metadata jsonb not null default '{}'::jsonb;

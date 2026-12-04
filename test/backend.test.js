@@ -113,8 +113,10 @@ test('catalogue: no secrets, locked and unpublished servers handled', async () =
   vpn({ app, q, auth: 0, admin: 0, rank: () => 1, RANK: { standard: 1, premium: 2, diamond: 3 } });
   const run = async k => { let out; await routes[k]({ query: { all: '1' }, user: {} }, { set() {}, json: v => out = v }); return out; };
   const pub = await run('get/api/v1/vpn/catalog'), mine = await run('get/api/v1/vpn/servers');
-  assert.ok(!/SECRET|private\.example|proj|blob|config/.test(JSON.stringify(pub)));
-  assert.deepEqual(pub.servers.map(s => s.id), ['a', 'b', 'd']);
+  assert.ok(!/SECRET|private\.example/.test(JSON.stringify(pub)));
+  for (const s of pub.servers) for (const field of ['blob', 'config', 'config_json', 'credentials', 'password', 'username', 'source', 'project_id', 'pxxl_project_id', 'endpoint_host', 'endpoint_port']) assert.ok(!Object.hasOwn(s, field));
+  assert.deepEqual(pub.servers.filter(s => s.configured).map(s => s.id), ['a', 'b', 'd']);
+  assert.ok(pub.servers.some(s => s.configured === false && s.status === 'unprovisioned'));
   assert.equal(pub.servers[1].country_code, 'fr');
   const by = Object.fromEntries(mine.servers.map(s => [s.id, s]));
   assert.equal(open(Buffer.from(by.a.blob, 'base64')).config, base.config);

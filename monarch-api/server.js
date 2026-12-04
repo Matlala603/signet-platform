@@ -117,6 +117,7 @@ app.post('/api/pay/itn',async(req,res)=>{
 });
 
 require('./vpn')({app,q,auth,admin,rank,RANK});
+require('./pxxl-pool')({app,q,auth,admin,rank,RANK});
 /* ---------- admin ---------- */
 app.get('/admin',(req,res)=>res.sendFile(path.join(__dirname,'admin.html')));
 const up=multer({storage:multer.diskStorage({destination:UP,filename:(r,f,cb)=>cb(null,crypto.randomUUID()+path.extname(f.originalname))}),limits:{fileSize:(+E.MAX_UPLOAD_MB||2048)*1048576}});

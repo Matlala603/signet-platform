@@ -1,6 +1,6 @@
 /* Monarch VPN node for a Pxxl web service. Pxxl terminates TLS; this listens on $PORT,
    answers the health check and passes WebSocket upgrades on the secret path to Xray (VLESS). */
-const http = require('http'), net = require('net'), fs = require('fs'), { spawn } = require('child_process');
+const http = require('http'), net = require('net'), fs = require('fs'), crypto = require('crypto'), { spawn } = require('child_process');
 
 function xrayConfig(uuid, path, port) {
   return { log: { loglevel: 'warning', access: 'none' },
@@ -31,8 +31,23 @@ function front({ path, upstreamPort, isAlive }) {
   return server;
 }
 
+function workerSignature(secret, timestamp, body) {
+  return crypto.createHmac('sha256', secret).update(`${timestamp}\n${JSON.stringify(body || {})}`).digest('hex');
+}
+async function notify(base, id, secret, kind, body) {
+  if (!base || !id || !secret) return;
+  const timestamp = Date.now();
+  try {
+    await fetch(`${base.replace(/\/$/, '')}/internal/workers/${kind === 'register' ? 'register' : `${encodeURIComponent(id)}/heartbeat`}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-worker-id': id, 'x-worker-timestamp': String(timestamp), 'x-worker-signature': workerSignature(secret, timestamp, body) },
+      body: JSON.stringify(body || {})
+    });
+  } catch (e) { console.error('backend notify failed:', e.message); }
+}
+
 if (require.main === module) {
-  const { VLESS_UUID: uuid, WS_PATH: path, PORT = '8080', XRAY_BIN = '/usr/local/bin/xray' } = process.env;
+  const { VLESS_UUID: uuid, WS_PATH: path = '/_monarch_ws', PORT = '8080', XRAY_BIN = '/usr/local/bin/xray', ADMIN_BASE_URL, WORKER_SHARED_SECRET, WORKER_ID = crypto.randomUUID(), PUBLIC_HOST, PUBLIC_PORT = '443', WORKER_NAME, LOCATION_ID } = process.env;
   let alive = false;
   /* Before the variables are set (the first deploy) only the health page runs. */
   if (uuid && path) {
@@ -42,6 +57,12 @@ if (require.main === module) {
     x.on('exit', c => { console.error('Xray stopped', c); process.exit(1); });
     const check = setInterval(() => { const s = net.connect(10000, '127.0.0.1', () => { alive = true; s.destroy(); clearInterval(check); }); s.on('error', () => {}); }, 300);
   } else { alive = true; console.warn('VLESS_UUID and WS_PATH are not set: VPN service is not running'); }
-  front({ path: path || '/disabled', upstreamPort: 10000, isAlive: () => alive }).listen(+PORT, '0.0.0.0', () => console.log('Node listening on ' + PORT));
+  front({ path: path || '/disabled', upstreamPort: 10000, isAlive: () => alive }).listen(+PORT, '0.0.0.0', async () => {
+    console.log('Node listening on ' + PORT);
+    if (ADMIN_BASE_URL && PUBLIC_HOST && uuid && WORKER_SHARED_SECRET) {
+      await notify(ADMIN_BASE_URL, WORKER_ID, WORKER_SHARED_SECRET, 'register', { name: WORKER_NAME || WORKER_ID, host: PUBLIC_HOST, port: +PUBLIC_PORT, ws_path: path, client_uuid: uuid, location_id: LOCATION_ID || null });
+      setInterval(() => notify(ADMIN_BASE_URL, WORKER_ID, WORKER_SHARED_SECRET, 'heartbeat', { metadata: { alive, worker_version: '1.0.0' } }), 30000).unref();
+    } else console.warn('Worker registration disabled: set ADMIN_BASE_URL, PUBLIC_HOST and WORKER_SHARED_SECRET');
+  });
 }
-module.exports = { front, xrayConfig };
+module.exports = { front, xrayConfig, workerSignature };

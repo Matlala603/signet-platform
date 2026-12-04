@@ -106,6 +106,7 @@ class FriendLibv2rayBridge private constructor(
                         it.parameterTypes[1] == Integer::class.java)
             } ?: throw IllegalStateException("libv2ray CoreController.startLoop() not found")
 
+            controller = createdController
             try {
                 when (startLoopMethod.parameterTypes.size) {
                     1 -> startLoopMethod.invoke(createdController, configContent)
@@ -113,6 +114,7 @@ class FriendLibv2rayBridge private constructor(
                     else -> throw IllegalStateException("Unsupported startLoop() signature")
                 }
             } catch (t: Throwable) {
+                stop()
                 throw unwrapReflectionFailure(t)
             }
 

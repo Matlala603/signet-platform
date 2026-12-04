@@ -21,6 +21,64 @@ import java.security.MessageDigest
 class MonarchVpnPlugin : Plugin() {
     private var stagedConfig: String? = null
     private var stagedLabel: String = ""
+    private var permissionPending = false
+
+    /** Build capabilities, not a promise that a particular server or device has been verified. */
+    @PluginMethod
+    fun capabilities(call: PluginCall) {
+        val o = JSObject()
+        o.put("protocols", JSArray(XrayConfigFactory.protocols))
+        o.put("transports", JSArray(XrayConfigFactory.transports))
+        o.put("security", JSArray(listOf("none", "tls", "reality")))
+        o.put("engine", "Xray")
+        o.put("engineVersion", "1.250911.0")
+        o.put("platform", "android")
+        o.put("abis", JSArray(listOf("arm64-v8a")))
+        val dir = java.io.File(context.applicationInfo.nativeLibraryDir)
+        o.put("runtimeAvailable", FriendLibv2rayBridge.isPotentiallyAvailable(context) &&
+            java.io.File(dir, "libpdnsd.so").exists() && java.io.File(dir, "libvtun2socks.so").exists())
+        o.put("reality", true)
+        o.put("dnsMode", "tcp_via_selected_proxy")
+        o.put("ipv6Mode", "blocked_by_android")
+        o.put("statsScope", "app_uid_transport_bytes")
+        o.put("probeType", "tcp_connect_only")
+        o.put("maxProbeServers", 30)
+        o.put("caveats", JSArray(listOf(
+            "ARM64 Android 7+ build; engine assets and VPN permission required. No physical-device verification is implied.",
+            "IPv4 tunnel; IPv6 is blocked for covered apps, not forwarded. Monarch's UID is excluded to prevent engine loops.",
+            "DNS uses TCP to 1.1.1.1:53 through the proxy with no resolver fallback; server-hostname bootstrap may use system DNS.",
+            "No persistent kill switch: traffic can resume outside the VPN after stop, startup failure, or revocation. Use Android always-on/block-without-VPN where applicable.",
+            "Raw JSON inbounds/routing are replaced with app-owned full-tunnel routing. Advanced outbound settings remain core-dependent.",
+            "HTTP proxy carries TCP only. UDP support depends on the proxy protocol and server; no UDP capability is inferred by the startup test.",
+            "Plain SOCKS5/HTTP proxies and VLESS security=none do not themselves encrypt traffic; use TLS/Reality or an encrypted proxy protocol when confidentiality is needed.",
+            "Reality importer is based on bundled Xray v1.250911.0 metadata/symbols; actual handshake requires a matching server.",
+            "TCP probes target supplied public endpoints only and do not verify TLS, credentials or tunnel connectivity."
+        )))
+        call.resolve(o)
+    }
+
+    @PluginMethod
+    fun validateConfig(call: PluginCall) {
+        try {
+            val parsed = XrayConfigFactory.parse(call.getString("config") ?: "", call.getString("label") ?: "")
+            val o = JSObject(); o.put("config", parsed.configJson); o.put("label", parsed.label)
+            o.put("validated", "syntax_and_import_only"); o.put("connected", false)
+            call.resolve(o)
+        } catch (t: Throwable) { call.reject(t.message?.take(180) ?: "Invalid server config") }
+    }
+
+    @PluginMethod
+    fun probeServers(call: PluginCall) {
+        try {
+            val servers = call.getArray("servers") ?: throw IllegalArgumentException("servers array is required")
+            val targets = ServerProber.validate(servers)
+            val timeout = call.getInt("timeoutMs", 2500) ?: 2500
+            ServerProber.probe(targets, timeout, { results ->
+                val o = JSObject(); o.put("results", results); o.put("probeType", "tcp_connect_only")
+                o.put("tunnelVerified", false); call.resolve(o)
+            }, { call.reject(it) })
+        } catch (t: Throwable) { call.reject(t.message?.take(180) ?: "Invalid TCP probe request") }
+    }
 
     /** Everything the app needs to refuse clones, second spaces and emulators. */
     @PluginMethod
@@ -61,6 +119,7 @@ class MonarchVpnPlugin : Plugin() {
     @PluginMethod
     fun connect(call: PluginCall) {
         if (android.os.Process.myUid() / 100000 != 0) { call.reject("Monarch cannot connect from a cloned app or a second space"); return }
+        if (permissionPending) { call.reject("A VPN permission request is already pending"); return }
         var raw = call.getString("config")
         val blob = call.getString("blob")
         try {
@@ -73,13 +132,14 @@ class MonarchVpnPlugin : Plugin() {
             call.reject(t.message ?: "This server config is not valid"); return
         }
         val ask = VpnService.prepare(context)
-        if (ask != null) startActivityForResult(call, ask, "permissionResult") else begin(call)
+        if (ask != null) { permissionPending = true; startActivityForResult(call, ask, "permissionResult") } else begin(call)
     }
 
     @ActivityCallback
     private fun permissionResult(call: PluginCall?, result: ActivityResult) {
+        permissionPending = false
         if (call == null) return
-        if (result.resultCode == Activity.RESULT_OK) begin(call) else call.reject("VPN permission was declined")
+        if (result.resultCode == Activity.RESULT_OK) begin(call) else { stagedConfig = null; call.reject("VPN permission was declined") }
     }
 
     private fun begin(call: PluginCall) {
@@ -96,6 +156,7 @@ class MonarchVpnPlugin : Plugin() {
 
     @PluginMethod
     fun disconnect(call: PluginCall) {
+        stagedConfig = null
         MonarchVpnService.stop(context)
         call.resolve()
     }
@@ -109,6 +170,11 @@ class MonarchVpnPlugin : Plugin() {
         o.put("label", MonarchVpnService.label)
         o.put("rx", MonarchVpnService.rxBytes())
         o.put("tx", MonarchVpnService.txBytes())
+        o.put("statsScope", "app_uid_transport_bytes")
+        o.put("statsApproximate", true)
+        o.put("dnsMode", "tcp_via_selected_proxy")
+        o.put("ipv6Mode", "blocked_by_android")
+        o.put("killSwitch", false)
         call.resolve(o)
     }
 
