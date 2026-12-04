@@ -23,7 +23,8 @@ jobs:
       - name: Arrange web files and icon
         run: |
           mkdir -p www assets
-          cp index.html style.css app.js config.js www/
+          cp index.html style.css app.js config.js servers.js catalog.js tunnel.js www/
+          cp -r flags www/flags
           cp icon-only.png icon-foreground.png icon-background.png assets/
       - run: npm install
       - run: npx cap add android
