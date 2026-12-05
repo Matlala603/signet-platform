@@ -56,8 +56,8 @@ const cap=s=>String(s||'').charAt(0).toUpperCase()+String(s||'').slice(1),money=
 let tt;const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(tt);tt=setTimeout(()=>t.classList.remove('show'),3000)};
 let K=localStorage.ak||'',tab='files',ROWS=[];
 async function api(m,u,b,form){const r=await fetch('/admin'+u,{method:m,headers:{'x-admin-key':K,...(b&&!form?{'content-type':'application/json'}:{})},body:form?b:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'Request failed');return j}
-const TABS=[['files','Files','library'],['users','Members','user'],['servers','Servers','globe'],['networks','Networks','signal'],['configs','Config files','lock'],['plans','Plans','star'],['coupons','Coupons','tag'],['announcements','News','bell'],['tickets','Support','support'],['payments','Payments','market'],['info','App and info','gear']];
-const KEY={files:'id',users:'id',servers:'id',networks:'id',plans:'tier',coupons:'code',announcements:'id',tickets:'id',payments:'id'};
+const TABS=[['files','Files','library'],['users','Members','user'],['servers','Servers','globe'],['workers','Pxxl nodes','signal'],['networks','Networks','signal'],['configs','Config files','lock'],['plans','Plans','star'],['coupons','Coupons','tag'],['announcements','News','bell'],['tickets','Support','support'],['payments','Payments','market'],['info','App and info','gear']];
+const KEY={files:'id',users:'id',servers:'id',workers:'id',networks:'id',plans:'tier',coupons:'code',announcements:'id',tickets:'id',payments:'id'};
 const TIERS=['standard','premium','diamond'],SEL=(n,o,l)=>`<label class="fl">${l}<select name="${n}">${o.map(x=>`<option value="${x[0]}">${x[1]}</option>`).join('')}</select></label>`,TIER=SEL('tier',TIERS.map(t=>[t,cap(t)]),'Membership'),YN=SEL('enabled',[['true','Enabled'],['false','Disabled']],'Status');
 const F=(n,l,a='')=>`<label class="fl">${l}<input name="${n}" ${a}></label>`;
 const FORMS={
@@ -72,6 +72,7 @@ const VIEW={
 files:{t:r=>r.title,s:r=>r.description,g:r=>[[cap(r.tier)],[r.price_cents>0?money(r.price_cents):'Members only','dim'],[sz(r.size),'dim']],a:[['edit','edit','Edit'],['del','trash','Delete','danger']]},
 users:{t:r=>r.label||[r.manufacturer,r.model].filter(Boolean).join(' ')||r.email||'Device '+r.id,s:r=>[(r.label?[r.manufacturer,r.model].filter(Boolean).join(' '):''),(r.os_version?'Android '+r.os_version:''),'Last seen '+(dt(r.last_seen)||'never'),'Joined '+dt(r.created_at)].filter(Boolean).join('\n'),g:r=>[[cap(r.tier)],[new Date(r.expires_at)>new Date()?'Expires '+new Date(r.expires_at).toLocaleDateString():'Expired',new Date(r.expires_at)>new Date()?'dim':'bad'],r.banned?['Banned','bad']:['Active','dim'],...(r.app_version?[['App '+r.app_version,'dim']]:[])],a:[['days','clock','Add days'],['tier','star','Tier'],['label','edit','Note'],['ban','ban','Ban or unban'],['del','trash','Delete','danger']]},
 servers:{t:r=>r.name,s:r=>[r.city,r.country].filter(Boolean).join(', ')+' - '+r.protocol,g:r=>[[cap(r.tier)],[r.enabled?'Enabled':'Disabled',r.enabled?'dim':'bad'],['Priority '+r.priority,'dim'],...(r.network_id?[[r.network_id,'dim']]:[])],a:[['sedit','edit','Edit'],['sexport','download','Export file'],['stog','power','Enable or disable'],['del','trash','Delete','danger']]},
+workers:{t:r=>r.name||r.id,s:r=>[r.host+':'+r.port+r.ws_path,r.location_id?'Labeled as '+r.location_id:'Not yet provisioned','Last seen '+(dt(r.last_seen)||'never')].filter(Boolean).join('\n'),g:r=>[[r.alive?'Online':'Offline',r.alive?'':'bad'],[cap(r.state),r.state==='claimed'?'dim':''],[r.enabled?'Enabled':'Disabled',r.enabled?'dim':'bad']],a:[['provision','plus','Provision as a server'],['wstart','power','Start'],['wstop','power','Stop']]},
 networks:{t:r=>r.name,s:r=>r.detail||r.carrier,g:r=>[[cap(r.tier)],[r.enabled?'Enabled':'Disabled',r.enabled?'dim':'bad']],a:[['sedit','edit','Edit'],['del','trash','Delete','danger']]},
 plans:{t:r=>cap(r.tier),s:r=>String(r.perks||'').split('|').join('\n'),g:r=>[[money(r.price_cents)],[r.days+' days','dim']],a:[['plan','edit','Edit']]},
 coupons:{t:r=>r.code,s:r=>r.expires_at?'Expires '+dt(r.expires_at):'No expiry',g:r=>[[r.percent+'% off'],[r.used+' used','dim']],a:[['del','trash','Delete','danger']]},
@@ -90,7 +91,7 @@ async function render(){
  if(!K){loginView();return}
  if(tab==='info')return infoView();
  if(tab==='configs'){$('#app').innerHTML=head()+`<main><h2 class="sec">Config files</h2><div class="card"><p style="color:var(--mut)">Create an encrypted file that only the Monarch app can open. Nobody can read the server details inside it. Members open it with Import file on the Servers tab. You can also export any saved server from the Servers tab.</p></div>${FORMS.configs}</main>`;return}
- let rows=[];try{rows=await api('GET','/list/'+tab)}catch(e){if(e.message==='Forbidden'){localStorage.removeItem('ak');K='';return render()}toast(e.message)}
+ let rows=[];try{rows=await api('GET',tab==='workers'?'/workers':'/list/'+tab)}catch(e){if(e.message==='Forbidden'){localStorage.removeItem('ak');K='';return render()}toast(e.message)}
  ROWS=rows;const nm=TABS.find(t=>t[0]===tab)[1];
  $('#app').innerHTML=head()+`<main>${FORMS[tab]||''}<h2 class="sec">${nm}<span class="count">${rows.length}</span></h2>${rows.map(card).join('')||'<div class="empty">Nothing here yet</div>'}</main>`;
  const on=document.querySelector('.chip.on');if(on)on.scrollIntoView({inline:'center',block:'nearest'})}
@@ -109,6 +110,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]')
  else if(a==='label'){const v=await ask('Note for this device',[{n:'label',l:'Name or note',v:r.label||''}]);if(!v)return;await api('PATCH','/users/'+id,v);toast('Saved')}
  else if(a==='plan'){const v=await ask('Edit plan',[{n:'price',l:'Price in Rand',type:'number',v:r.price_cents/100},{n:'days',l:'Days of access',type:'number',v:r.days},{n:'perks',l:'Perks separated by |',area:1,v:r.perks}]);if(!v)return;await api('PUT','/plans/'+id,v);toast('Saved')}
  else if(a==='reply'){const v=await ask('Reply to member',[{n:'reply',l:'Reply',area:1,v:r.reply||''}],'Send');if(!v||!v.reply)return;await api('POST','/tickets/'+id+'/reply',v);toast('Reply sent')}
+ else if(a==='provision'){const v=await ask('Provision '+(r.name||id)+' as a real server',[{n:'server_id',l:'Server id',v:id},{n:'name',l:'Display name',v:r.name||id},{n:'city',l:'City (be honest about where this node actually is)'},{n:'country',l:'Country (be honest about where this node actually is)'},{n:'tier',l:'Membership',o:TIERS,v:'standard'}],'Provision');if(!v||!v.city||!v.country)return;await api('POST','/workers/'+id+'/provision',v);toast('Provisioned. It now appears on the Servers tab')}
+ else if(a==='wstart'){await api('POST','/workers/'+id+'/start');toast('Started')}
+ else if(a==='wstop'){if(!await ask('Stop this node? Members using it will be disconnected.',[],'Stop'))return;await api('POST','/workers/'+id+'/stop');toast('Stopped')}
 }catch(err){toast(err.message)}render()});
 document.addEventListener('submit',async e=>{const f=e.target,n=f.dataset.f;if(!n)return;e.preventDefault();try{
  if(n==='login'){K=f.k.value;localStorage.ak=K}
